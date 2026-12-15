@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 
 import psycopg
+import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
 
 from app.config import Settings
+from app.db.repositories import profiler
 from app.db.sql import build_sql as bsql
 from app.main import create_app
 from app.services import activation
-from tests.support import GV, ROOT, Api, add_rows, build, col
+from tests.support import GV, ROOT, SR, Api, add_rows, build, col
 
 
 @contextmanager
@@ -145,3 +149,95 @@ def test_activation_that_cannot_lock_is_503_and_changes_nothing(
         active = c.execute("SELECT active_version FROM registry.datasets WHERE dataset = %s", (ds,))
         assert active.fetchone() == (None,)
     assert gv.post(f"/datasets/{ds}/versions/{v}/activate").status_code == 200
+
+
+@contextmanager
+def checks_held(monkeypatch) -> Iterator[threading.Semaphore]:
+    """Every check stops inside its profile (with its connection) until released; counts arrivals."""
+    release, arrived = threading.Event(), threading.Semaphore(0)
+    real = profiler.profile_dataset
+
+    def slow(*args):
+        arrived.release()
+        assert release.wait(30)
+        return real(*args)
+
+    monkeypatch.setattr(profiler, "profile_dataset", slow)
+    try:
+        yield arrived
+    finally:
+        release.set()
+
+
+def test_slow_checks_leave_room_for_everyone_else(raw_dsn, make_dataset, monkeypatch) -> None:
+    mine, theirs = make_dataset(GV, [{"Code": "A"}]), make_dataset(SR, [{"Code": "A"}])
+    cols = [col("Code", "student_id", pid=True)]
+    # One shared connection: if a check held it, nothing else could be answered.
+    with small_app(raw_dsn, pool_min_size=1, pool_max_size=1, pool_timeout_seconds=1) as c:
+        gv, sr = Api(c, GV), Api(c, SR)
+        with ThreadPoolExecutor(10) as ex:
+            with checks_held(monkeypatch) as arrived:
+                first = ex.submit(gv.post, "/suggestions", {"dataset": mine, "columns": cols})
+                assert arrived.acquire(timeout=10)
+                more = [
+                    ex.submit(gv.post, "/suggestions", {"dataset": mine, "columns": cols}) for _ in range(5)
+                ]
+                # Three of the group's extra checks may queue; the others are told to come back.
+                done, waiting = wait(more, timeout=5)
+                refused = [f.result() for f in done]
+                assert len(refused) == 2 and len(waiting) == 3
+                for r in refused:
+                    assert_busy(r)
+                other = ex.submit(sr.post, "/suggestions", {"dataset": theirs, "columns": cols})
+                assert arrived.acquire(timeout=10)  # the other group's check runs alongside
+                assert gv.get(f"/datasets/{mine}/versions").status_code == 200
+                assert gv.post("/suggestions", {"dataset": "no_such", "columns": cols}).status_code == 404
+            assert all(f.result().status_code == 201 for f in [first, other, *waiting])
+
+
+def test_two_approvals_at_once_save_one_version(gv, make_dataset, monkeypatch) -> None:
+    ds = make_dataset(GV, [{"Code": f"00{i}"} for i in range(5)])
+    sid = gv.suggest(ds, [col("Code", "student_id", "integer", pid=True)])["suggestion_id"]
+    with ThreadPoolExecutor(2) as ex:
+        with checks_held(monkeypatch) as arrived:
+            both = [ex.submit(gv.post, f"/suggestions/{sid}/approve", {}) for _ in range(2)]
+            assert arrived.acquire(timeout=10)  # both have already seen it as open
+            time.sleep(0.3)
+        answers = sorted((f.result() for f in both), key=lambda r: r.status_code)
+    assert [r.status_code for r in answers] == [200, 409]
+    assert answers[1].json()["type"].endswith("already_approved")
+    assert len(gv.get(f"/datasets/{ds}/versions").json()["versions"]) == 1
+
+
+def test_a_check_over_its_time_limit_is_503_and_saves_nothing(raw_dsn, make_dataset) -> None:
+    ds = make_dataset(GV, [{"Code": "A"}])
+    with psycopg.connect(raw_dsn) as c:
+        n = c.execute("SELECT count(*) FROM registry.suggestions").fetchone()
+    with small_app(raw_dsn, check_timeout_seconds=1) as app, psycopg.connect(raw_dsn) as blocker:
+        api = Api(app, GV)
+        assert api.get(f"/datasets/{ds}/versions").status_code == 200
+        real = profiler.profile_dataset
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                profiler,
+                "profile_dataset",
+                lambda conn, *a: (conn.execute("SELECT pg_sleep(5)"), real(conn, *a)),
+            )
+            assert_busy(
+                api.post("/suggestions", {"dataset": ds, "columns": [col("Code", "student_id")]}), "timed_out"
+            )
+        assert blocker.execute("SELECT count(*) FROM registry.suggestions").fetchone() == n
+
+
+def test_activation_stops_waiting_but_the_build_goes_on(raw_dsn, make_dataset) -> None:
+    ds = make_dataset(GV, [{"Code": "A"}])
+    with small_app(raw_dsn, activation_wait_seconds=0.3) as app, psycopg.connect(raw_dsn) as blocker:
+        api = Api(app, GV)
+        v = api.suggest(ds, [col("Code", "student_id", pid=True)])["version"]
+        blocker.execute("SELECT 1 FROM registry.datasets WHERE dataset = %s FOR UPDATE", (ds,))
+        r = api.post(f"/datasets/{ds}/versions/{v}/activate")
+        assert r.status_code == 409 and r.json()["type"].endswith("build_in_progress")
+        blocker.rollback()
+        deadline = time.monotonic() + 20
+        while api.post(f"/datasets/{ds}/versions/{v}/activate").status_code != 200:
+            assert time.monotonic() < deadline

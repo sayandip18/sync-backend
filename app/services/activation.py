@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any, TypeVar
+from uuid import UUID
 
 import psycopg
 from psycopg import sql
@@ -21,13 +22,15 @@ from psycopg_pool import ConnectionPool
 
 from app.api.errors import Busy, ProblemError, not_found
 from app.db.locks import with_short_locks
+from app.db.pool import prepare_aggregate
 from app.db.repositories import builds, raw, versions
 from app.db.sql import view_sql
 from app.db.util import row, rows
 from app.services.builds import BuildService
+from app.services.limits import Limits
 from app.tenancy import TenantContext
 
-BUILD_WAIT_SECONDS = 600
+POLL_SECONDS = 0.25
 T = TypeVar("T")
 NUMERIC = ("integer", "decimal")
 SWITCH_TRIES = 5  # about 12 s of waiting for readers, then the caller is told to retry
@@ -42,8 +45,16 @@ def _body(dataset: str, version: int) -> dict[str, Any]:
 
 
 class ActivationService:
-    def __init__(self, pool: ConnectionPool, build_service: BuildService) -> None:
-        self.pool, self.builds = pool, build_service
+    def __init__(
+        self,
+        pool: ConnectionPool,
+        build_service: BuildService,
+        limits: Limits,
+        wait_seconds: float,
+        guard_timeout_seconds: int,
+    ) -> None:
+        self.pool, self.builds, self.limits = pool, build_service, limits
+        self.wait_seconds, self.guard_timeout_seconds = wait_seconds, guard_timeout_seconds
 
     # -- activate -----------------------------------------------------------------------------------
     def activate(self, ctx: TenantContext, dataset: str, version: int) -> dict[str, Any]:
@@ -57,7 +68,9 @@ class ActivationService:
 
         with self.pool.connection() as conn:
             current = self._baseline(conn, ctx, dataset, version)
-            if current is not None:
+        if current is not None:
+            with self.limits.aggregates.slot(ctx.tenant_id), self.pool.connection() as conn:
+                prepare_aggregate(conn, self.guard_timeout_seconds)
                 self._check_guards(conn, ctx, dataset, current, version)
         return self._switch(ctx, dataset, version, expect_guarded_against=current)
 
@@ -170,7 +183,11 @@ class ActivationService:
             )
             job_id = inflight["id"] if inflight else builds.enqueue_job(conn, ctx, dataset, version)[0]
         self.builds.wake()
-        deadline = time.monotonic() + BUILD_WAIT_SECONDS
+        with self.limits.activations.slot(ctx.tenant_id):
+            self._wait_for(ctx, version, job_id)
+
+    def _wait_for(self, ctx: TenantContext, version: int, job_id: UUID) -> None:
+        deadline = time.monotonic() + self.wait_seconds
         while time.monotonic() < deadline:
             with self.pool.connection() as conn:
                 job = builds.get_job(conn, ctx, job_id)
@@ -181,11 +198,12 @@ class ActivationService:
                 raise _refused(
                     f"Version {version} could not be built, so it was not activated: {job['error']}"
                 )
-            time.sleep(0.1)
+            time.sleep(POLL_SECONDS)
         raise ProblemError(
             409,
             "build_in_progress",
-            f"Version {version} is still building. Nothing changed; try activating it again shortly.",
+            f"Version {version} is still building, and the build continues. Nothing changed; try "
+            "activating it again shortly.",
         )
 
     def _check_guards(

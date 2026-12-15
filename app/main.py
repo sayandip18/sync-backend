@@ -18,6 +18,7 @@ from app.services.builds import BuildService
 from app.services.clean_data import CleanDataService
 from app.services.job_runner import JobRunner
 from app.services.joins import JoinService
+from app.services.limits import Limits
 from app.services.suggestions import SuggestionService
 from app.services.versions import VersionService
 from app.tenancy import TenantDirectory
@@ -35,13 +36,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings.pool_max_size,
             settings.pool_timeout_seconds,
         )
+        # Separate connections, so checks that take minutes leave the shared ones free.
+        n = settings.check_max_concurrent
+        check_pool = create_pool(
+            settings.database_url, 1, n, settings.pool_timeout_seconds, settings.check_timeout_seconds
+        )
         pool.open(wait=True)
+        check_pool.open(wait=True)
+        limits = Limits.from_settings(settings)
         app.state.pool = pool
         app.state.tenants = TenantDirectory.load(settings.tenants_file)
-        app.state.suggestions = SuggestionService(pool)
+        app.state.suggestions = SuggestionService(pool, check_pool, limits)
         app.state.versions = VersionService(pool)
         app.state.clean_data = CleanDataService(pool)
-        app.state.joins = JoinService(pool)
+        app.state.joins = JoinService(pool, limits, settings.aggregate_timeout_seconds)
         build_service = BuildService(pool, settings.database_url)
         runner = JobRunner(
             build_service,
@@ -51,12 +59,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         build_service.wake = runner.wake  # enqueue nudges a worker instead of waiting for the poll
         app.state.builds, app.state.runner = build_service, runner
-        app.state.activation = ActivationService(pool, build_service)
+        app.state.activation = ActivationService(
+            pool,
+            build_service,
+            limits,
+            settings.activation_wait_seconds,
+            settings.aggregate_timeout_seconds,
+        )
         runner.start()
         try:
             yield
         finally:
             runner.stop()
+            check_pool.close()
             pool.close()
 
     app = FastAPI(title="SchoolSync", version="1.0.0", lifespan=lifespan)

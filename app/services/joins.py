@@ -15,9 +15,11 @@ from psycopg_pool import ConnectionPool
 
 from app.api.api_types import SideSpec
 from app.api.errors import ProblemError, not_found
+from app.db.pool import prepare_aggregate
 from app.db.repositories import builds, raw, versions
 from app.db.util import row
 from app.domain import joins as dj
+from app.services.limits import Limits
 from app.tenancy import TenantContext
 
 
@@ -41,8 +43,8 @@ def _not_built(dataset: str, version: int | None) -> ProblemError:
 
 
 class JoinService:
-    def __init__(self, pool: ConnectionPool) -> None:
-        self.pool = pool
+    def __init__(self, pool: ConnectionPool, limits: Limits, timeout_seconds: int) -> None:
+        self.pool, self.limits, self.timeout_seconds = pool, limits, timeout_seconds
 
     def _resolve(self, conn: psycopg.Connection, ctx: TenantContext, s: SideSpec) -> _Side:
         if not raw.dataset_exists(conn, ctx, s.dataset):
@@ -85,6 +87,9 @@ class JoinService:
                     f"{rt.type}; only columns of the same type can be joined.",
                 )
             lt, rt = self._ready(conn, ctx, lt), self._ready(conn, ctx, rt)
+        # Both tables are read in full, so this part takes its turn; the answers above never wait.
+        with self.limits.aggregates.slot(ctx.tenant_id), self.pool.connection() as conn:
+            prepare_aggregate(conn, self.timeout_seconds)
             stats = _stats(conn, lt, rt)
         v = dj.classify(stats)
         return {

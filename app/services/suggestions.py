@@ -17,6 +17,7 @@ from app.db.repositories import profiler, raw, suggestions, versions
 from app.domain import checks as ck
 from app.domain.diff import Change, diff
 from app.domain.models import Column, UnknownOverrideColumn, apply_overrides, validate_columns
+from app.services.limits import Limits
 from app.tenancy import TenantContext
 
 # Stored status for each automatic decision; an approved one is moved to 'approved' once saved.
@@ -50,9 +51,36 @@ def _parse_uuid(raw_id: str) -> UUID:
         raise not_found("The suggestion") from None
 
 
+def _approvable(s: dict[str, Any] | None) -> dict[str, Any]:
+    if s is None:
+        raise not_found("The suggestion")
+    if s["status"] == "approved":
+        raise ProblemError(
+            409,
+            "already_approved",
+            "This suggestion is already approved"
+            + (f" as version {s['resulting_version']}." if s["resulting_version"] else "."),
+        )
+    if s["decision"] != "needs_review":
+        raise ProblemError(
+            409,
+            "not_approvable",
+            f"Only a suggestion that needs review can be approved; this one is {s['decision']}. "
+            "Fix the design and submit a new suggestion.",
+        )
+    return s
+
+
 class SuggestionService:
-    def __init__(self, pool: ConnectionPool) -> None:
-        self.pool = pool
+    def __init__(self, pool: ConnectionPool, check_pool: ConnectionPool, limits: Limits) -> None:
+        self.pool, self.check_pool, self.limits = pool, check_pool, limits
+
+    def _check(self, ctx: TenantContext, dataset: str, columns: list[Column]) -> list[ck.CheckResult]:
+        """Read every raw row and evaluate the design: minutes for millions of rows. It takes its turn, on
+        connections of its own, and no lock or other transaction is held meanwhile."""
+        with self.limits.checks.slot(ctx.tenant_id), self.check_pool.connection() as conn:
+            profile = profiler.profile_dataset(conn, ctx.tenant_id, dataset, columns)
+        return ck.evaluate(columns, profile)
 
     # -- POST /suggestions -----------------------------------------------------------------------
     def submit(self, ctx: TenantContext, body: SuggestionIn) -> dict[str, Any]:
@@ -71,7 +99,8 @@ class SuggestionService:
         with self.pool.connection() as conn:
             if not raw.dataset_exists(conn, ctx, dataset):
                 raise not_found(f"Dataset '{dataset}'")
-            results = ck.evaluate(columns, profiler.profile_dataset(conn, ctx.tenant_id, dataset, columns))
+        results = self._check(ctx, dataset, columns)
+        with self.pool.connection() as conn:
             change = diff(versions.latest_columns(conn, ctx, dataset), columns)
             decision = ck.decide(results, change.needs_person)
             stored = [r.to_stored() for r in results]
@@ -118,38 +147,24 @@ class SuggestionService:
     def approve(self, ctx: TenantContext, suggestion_id: str, body: ApprovalIn) -> dict[str, Any]:
         sid = _parse_uuid(suggestion_id)
         with self.pool.connection() as conn:
-            # Lock the suggestion so two approvals of the same one cannot both save.
-            s = suggestions.get(conn, ctx, sid, lock=True)
-            if s is None:
-                raise not_found("The suggestion")
-            if s["status"] == "approved":
-                raise ProblemError(
-                    409,
-                    "already_approved",
-                    "This suggestion is already approved"
-                    + (f" as version {s['resulting_version']}." if s["resulting_version"] else "."),
-                )
-            if s["decision"] != "needs_review":
-                raise ProblemError(
-                    409,
-                    "not_approvable",
-                    f"Only a suggestion that needs review can be approved; this one is {s['decision']}. "
-                    "Fix the design and submit a new suggestion.",
-                )
+            s = _approvable(suggestions.get(conn, ctx, sid))
 
-            dataset = s["dataset"]
-            original = [Column.from_dict(c) for c in s["payload"]["columns"]]
-            overrides = [o.given() for o in body.columns]
-            try:
-                columns = apply_overrides(original, overrides)
-            except UnknownOverrideColumn as e:
-                raise ProblemError(422, "invalid_override", str(e)) from None
-            problems = validate_columns(columns)
-            if problems:
-                raise ProblemError(422, "invalid_override", "; ".join(problems))
+        dataset = s["dataset"]
+        original = [Column.from_dict(c) for c in s["payload"]["columns"]]
+        overrides = [o.given() for o in body.columns]
+        try:
+            columns = apply_overrides(original, overrides)
+        except UnknownOverrideColumn as e:
+            raise ProblemError(422, "invalid_override", str(e)) from None
+        problems = validate_columns(columns)
+        if problems:
+            raise ProblemError(422, "invalid_override", "; ".join(problems))
 
-            # Re-run the profile, evaluation and diff with the person's changes applied.
-            results = ck.evaluate(columns, profiler.profile_dataset(conn, ctx.tenant_id, dataset, columns))
+        # Re-run the profile, evaluation and diff with the person's changes applied.
+        results = self._check(ctx, dataset, columns)
+        with self.pool.connection() as conn:
+            # Locked, and asked again: someone else may have approved it while the rows were read.
+            _approvable(suggestions.get(conn, ctx, sid, lock=True))
             change: Change = diff(versions.latest_columns(conn, ctx, dataset), columns)
             stored = [r.to_stored() for r in results]
 

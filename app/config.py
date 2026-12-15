@@ -23,6 +23,14 @@ class Settings(BaseSettings):
     # Builds run in-process; this caps how many one tenant can run at once (ADR point 4).
     build_max_per_tenant: int = 1
     build_worker_threads: int = 2
+    # Slow requests, per process (see app/services/limits.py). Checks have their own connections.
+    check_max_concurrent: int = 3
+    check_max_per_tenant: int = 1
+    check_timeout_seconds: int = 300
+    aggregate_max_concurrent: int = 3
+    aggregate_timeout_seconds: int = 60
+    activation_max_waiting: int = 10
+    activation_wait_seconds: float = 60
     # On shutdown, builds still running after this long are cancelled and queued again.
     shutdown_grace_seconds: float = 30
 

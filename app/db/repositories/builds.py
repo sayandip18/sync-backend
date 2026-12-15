@@ -11,6 +11,7 @@ import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from app.db.locks import with_short_locks
 from app.db.util import row, rows, scalar
 from app.tenancy import TenantContext
 
@@ -205,6 +206,57 @@ def default_clean_table(conn: psycopg.Connection, ctx: TenantContext, dataset: s
         "ORDER BY (c.version = d.active_version) DESC NULLS LAST, c.version DESC LIMIT 1",
         (ctx.tenant_id, dataset),
     )
+
+
+# -- pruning -----------------------------------------------------------------------------------------
+
+_PRUNABLE = (
+    "SELECT * FROM (SELECT c.id, c.tenant_id, c.dataset, c.version, "
+    "COALESCE(pg_total_relation_size(to_regclass('clean.ct_' || c.id)), 0) AS bytes, "
+    "row_number() OVER (PARTITION BY c.tenant_id, c.dataset ORDER BY c.version DESC) AS age, "
+    "c.version IN (COALESCE(d.active_version, 0), COALESCE(d.previous_active_version, 0)) AS in_use "
+    "FROM registry.clean_tables c JOIN registry.datasets d USING (tenant_id, dataset) "
+    "WHERE c.status = 'ready') t WHERE age > %s AND NOT in_use"
+)
+
+
+def prunable_clean_tables(conn: psycopg.Connection, keep: int) -> list[dict[str, Any]]:
+    """Completed builds that are neither active, nor the rollback target, nor among the newest `keep`."""
+    return rows(conn, _PRUNABLE + " ORDER BY tenant_id, dataset, version", (keep,))
+
+
+def drop_clean_table(conn: psycopg.Connection, clean_table_id: int, keep: int) -> bool:
+    """Drop one old build with its rejected values. False if it is in use, being built or now kept."""
+
+    def drop() -> bool:
+        # Locking the dataset keeps activation and swaps out, so "not in use" stays true until commit.
+        ds = row(
+            conn,
+            "SELECT c.tenant_id, c.dataset, c.version FROM registry.clean_tables c "
+            "JOIN registry.datasets d USING (tenant_id, dataset) WHERE c.id = %s FOR UPDATE OF d",
+            (clean_table_id,),
+        )
+        still = row(conn, _PRUNABLE + " AND id = %s", (keep, clean_table_id))
+        if ds is None or still is None:
+            return False
+        name = version_lock_name(ds["tenant_id"], ds["dataset"], ds["version"])
+        if not scalar(conn, "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", (name,)):
+            return False
+        conn.execute(
+            sql.SQL("DROP TABLE IF EXISTS clean.{t}").format(t=sql.Identifier(f"ct_{clean_table_id}"))
+        )
+        conn.execute("DELETE FROM registry.clean_tables WHERE id = %s", (clean_table_id,))
+        return True
+
+    try:
+        return with_short_locks(conn, drop, attempts=3)
+    except psycopg.errors.LockNotAvailable:
+        return False
+
+
+def version_lock_name(tenant_id: str, dataset: str, version: int) -> str:
+    """A build holds the advisory lock with this name from start to swap."""
+    return f"{tenant_id}|{dataset}|{version}"
 
 
 # -- keyset pages ----------------------------------------------------------------------------------

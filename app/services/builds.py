@@ -178,16 +178,17 @@ class BuildService:
         if columns is None:
             raise BuildFailed(f"Version {version} of dataset '{dataset}' no longer exists.")
         cmap = bsql.column_map(columns)
-        ct = builds.ensure_clean_table(conn, ctx, dataset, version, cmap)
-        state.clean_table_id = ct
-        side = f"ct_{ct}_b{job_id.hex}"
-        state.side = side
         params = bsql.build_params(ctx.tenant_id, dataset, columns)
 
         # Same-version builds take turns; a different version or dataset runs alongside.
-        lock_name = f"{ctx.tenant_id}|{dataset}|{version}"
+        lock_name = builds.version_lock_name(ctx.tenant_id, dataset, version)
         conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (lock_name,))
         try:
+            # Under the lock: pruning removes a version's catalog row only when nobody is building it.
+            ct = builds.ensure_clean_table(conn, ctx, dataset, version, cmap)
+            state.clean_table_id = ct
+            side = f"ct_{ct}_b{job_id.hex}"
+            state.side = side
             conn.execute("DROP TABLE IF EXISTS pg_temp.stg")
             step = _StepTimer(job_id)
             self._drop_side(conn, state)  # left by an earlier attempt at this same job

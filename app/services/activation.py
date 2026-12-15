@@ -11,14 +11,16 @@ new version is built if needed, and two guards must pass against the version rea
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from decimal import Decimal
-from typing import Any
+from typing import Any, TypeVar
 
 import psycopg
 from psycopg import sql
 from psycopg_pool import ConnectionPool
 
-from app.api.errors import ProblemError, not_found
+from app.api.errors import Busy, ProblemError, not_found
+from app.db.locks import with_short_locks
 from app.db.repositories import builds, raw, versions
 from app.db.sql import view_sql
 from app.db.util import row, rows
@@ -26,7 +28,9 @@ from app.services.builds import BuildService
 from app.tenancy import TenantContext
 
 BUILD_WAIT_SECONDS = 600
+T = TypeVar("T")
 NUMERIC = ("integer", "decimal")
+SWITCH_TRIES = 5  # about 12 s of waiting for readers, then the caller is told to retry
 
 
 def _refused(detail: str) -> ProblemError:
@@ -61,7 +65,8 @@ class ActivationService:
     def rollback(self, ctx: TenantContext, dataset: str, version: int) -> dict[str, Any]:
         with self.pool.connection() as conn:
             self._require_version(conn, ctx, dataset, version)
-            with conn.transaction():
+
+            def switch_back() -> int:
                 ds = self._lock_dataset(conn, ctx, dataset)
                 if ds["active_version"] != version:
                     raise _refused(
@@ -86,7 +91,19 @@ class ActivationService:
                     "WHERE tenant_id = %s AND dataset = %s",
                     (prev, ctx.tenant_id, dataset),
                 )
-        return _body(dataset, prev)
+                return prev
+
+            return _body(dataset, self._locked(conn, switch_back))
+
+    @staticmethod
+    def _locked(conn: psycopg.Connection, change: Callable[[], T]) -> T:
+        try:
+            return with_short_locks(conn, change, SWITCH_TRIES)
+        except psycopg.errors.LockNotAvailable:
+            raise Busy(
+                "The data readers see is in use by long-running reads, so it was not switched. Nothing "
+                "changed; try again shortly."
+            ) from None
 
     # -- pieces -------------------------------------------------------------------------------------
     def _require_version(
@@ -240,10 +257,10 @@ class ActivationService:
     def _switch(
         self, ctx: TenantContext, dataset: str, version: int, expect_guarded_against: int | None
     ) -> dict[str, Any]:
-        with self.pool.connection() as conn, conn.transaction():
+        def switch() -> None:
             ds = self._lock_dataset(conn, ctx, dataset)
             if ds["active_version"] == version:
-                return _body(dataset, version)  # a concurrent request got there first
+                return  # a concurrent request got there first
             ct = builds.clean_table(conn, ctx, dataset, version)
             if ct is None or ct["status"] != "ready":
                 raise _refused(f"Version {version} has no completed build, so it was not activated.")
@@ -259,4 +276,7 @@ class ActivationService:
                 "WHERE tenant_id = %s AND dataset = %s",
                 (ds["active_version"], version, ctx.tenant_id, dataset),
             )
+
+        with self.pool.connection() as conn:
+            self._locked(conn, switch)
         return _body(dataset, version)

@@ -8,10 +8,13 @@ from contextlib import contextmanager
 
 import psycopg
 from fastapi.testclient import TestClient
+from psycopg import sql
 
 from app.config import Settings
+from app.db.sql import build_sql as bsql
 from app.main import create_app
-from tests.support import GV, ROOT, Api, build, col
+from app.services import activation
+from tests.support import GV, ROOT, Api, add_rows, build, col
 
 
 @contextmanager
@@ -56,3 +59,89 @@ def test_a_full_pool_is_503_with_retry_after_not_500(raw_dsn) -> None:
         with c.app.state.pool.connection():
             assert_busy(Api(c, GV).get("/datasets/students/versions"))
         assert Api(c, GV).get("/datasets/no_such/versions").status_code == 404  # and it recovers
+
+
+def test_rejected_values_survive_a_file_reloaded_during_the_build(
+    gv, make_dataset, raw_dsn, monkeypatch
+) -> None:
+    good = [{"Code": f"S{i}", "N": str(i), "Day": "01/02/2026"} for i in range(1, 3001)]
+    ds = make_dataset(GV, good)
+    cols = [
+        col("Code", "student_id", pid=True),
+        col("N", "marks", "integer", pid=True),
+        col("Day", "date", "date", format="DD/MM/YYYY"),
+    ]
+    sid = gv.suggest(ds, cols)["suggestion_id"]
+    version = gv.get(f"/suggestions/{sid}").json()["version"]
+    if version is None:
+        version = gv.approve(sid)["version"]
+    add_rows(
+        raw_dsn,
+        GV,
+        ds,
+        [
+            ("z_late.csv", 1, {"Code": "A", "N": " x ", "Day": "2026-02-01"}),
+            ("z_late.csv", 2, {"Code": "  ", "N": "7", "Day": "01/02/2026"}),
+            ("z_late.csv", 3, {"Code": " S1 ", "N": " 01 ", "Day": "01/02/2026"}),
+        ],
+    )
+    real = bsql.insert_loaded
+
+    def reload_first(*args):
+        """The moment between reading the raw rows and recording what was rejected."""
+        with psycopg.connect(raw_dsn) as c:
+            c.execute("DELETE FROM raw_records WHERE dataset = %s", (ds,))
+        return real(*args)
+
+    monkeypatch.setattr(bsql, "insert_loaded", reload_first)
+    job = build(gv, ds, version)
+    assert (job["rows_received"], job["rows_loaded"], job["rows_rejected"]) == (3003, 3000, 3)
+    with psycopg.connect(raw_dsn) as c:
+        got = c.execute(
+            "SELECT source_row, column_name, value, reason FROM registry.rejected_values "
+            "WHERE dataset = %s ORDER BY source_row, column_name",
+            (ds,),
+        ).fetchall()
+    assert got == [
+        (1, "Day", "2026-02-01", "cannot_convert"),
+        (1, "N", " x ", "cannot_convert"),
+        (2, "Code", "  ", "empty_not_allowed"),
+        (3, None, "S1 | 01", "duplicate_id"),
+    ]
+
+
+def test_a_long_read_delays_the_swap_but_not_other_readers(gv, make_dataset, raw_dsn) -> None:
+    ds = make_dataset(GV, [{"Code": f"S{i}"} for i in range(20)])
+    v = gv.suggest(ds, [col("Code", "student_id", pid=True)])["version"]
+    assert build(gv, ds, v)["status"] == "succeeded"
+    with psycopg.connect(raw_dsn) as reader:
+        ct = reader.execute("SELECT id FROM registry.clean_tables WHERE dataset = %s", (ds,)).fetchone()[0]
+        reader.execute(sql.SQL("SELECT 1 FROM clean.{t}").format(t=sql.Identifier(f"ct_{ct}")))
+        job = gv.post(f"/datasets/{ds}/builds", {"version": v}).json()["job_id"]
+        slowest, until = 0.0, time.monotonic() + 6
+        while time.monotonic() < until:
+            t = time.perf_counter()
+            assert gv.get(f"/datasets/{ds}/rows", params={"version": v}).status_code == 200
+            slowest = max(slowest, time.perf_counter() - t)
+        assert slowest < 3  # one lock timeout, not the whole 6 s the long read lasts
+        assert gv.get(f"/jobs/{job}").json()["status"] == "running"
+    deadline = time.monotonic() + 15
+    while gv.get(f"/jobs/{job}").json()["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert gv.get(f"/jobs/{job}").json()["status"] == "succeeded"
+
+
+def test_activation_that_cannot_lock_is_503_and_changes_nothing(
+    gv, make_dataset, raw_dsn, monkeypatch
+) -> None:
+    ds = make_dataset(GV, [{"Code": "A"}])
+    v = gv.suggest(ds, [col("Code", "student_id", pid=True)])["version"]
+    build(gv, ds, v)
+    monkeypatch.setattr(activation, "SWITCH_TRIES", 1)
+    with psycopg.connect(raw_dsn) as c:
+        c.execute("SELECT 1 FROM registry.datasets WHERE dataset = %s FOR UPDATE", (ds,))
+        assert_busy(gv.post(f"/datasets/{ds}/versions/{v}/activate"))
+    with psycopg.connect(raw_dsn) as c:
+        active = c.execute("SELECT active_version FROM registry.datasets WHERE dataset = %s", (ds,))
+        assert active.fetchone() == (None,)
+    assert gv.post(f"/datasets/{ds}/versions/{v}/activate").status_code == 200

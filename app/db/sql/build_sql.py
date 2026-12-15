@@ -51,6 +51,11 @@ def _must_be_non_empty(c: Column) -> bool:
     return (not c.can_be_empty) or c.part_of_id
 
 
+def _raw_needed(c: Column) -> bool:
+    """Whether /rejected may have to show this column's text exactly as received."""
+    return c.type != "text" or _must_be_non_empty(c)
+
+
 def create_side_table(side: str, columns: Sequence[Column]) -> sql.Composable:
     cmap = column_map(columns)
     cols = [
@@ -102,10 +107,18 @@ def staging_query(columns: Sequence[Column]) -> sql.Composable:
             e=_id("e", i), v=value, a=_id("v", i)
         )
 
-    s2 = sql.SQL("SELECT {base}, {es}, {vs} FROM s1").format(
+    # The received text travels with the row, so rejected values come from the same read as the counts. A
+    # text column can only be rejected for being empty; its other values are not worth carrying.
+    raws = [
+        sql.SQL("CASE WHEN {e} THEN {r} END AS {r}").format(e=_id("e", i), r=_id("r", i))
+        if c.type == "text"
+        else _id("r", i)
+        for i, c in enumerate(columns)
+        if _raw_needed(c)
+    ]
+    s2 = sql.SQL("SELECT {base}, {cols} FROM s1").format(
         base=base,
-        es=j(_id("e", i) for i in idx),
-        vs=j(typed(i, c) for i, c in enumerate(columns)),
+        cols=j([*(_id("e", i) for i in idx), *(typed(i, c) for i, c in enumerate(columns)), *raws]),
     )
     # f = a non-empty value that did not convert. Text always converts.
     s3 = sql.SQL("SELECT s2.*, {fs} FROM s2").format(
@@ -136,14 +149,21 @@ def staging_query(columns: Sequence[Column]) -> sql.Composable:
     else:
         rn = sql.SQL("1")
     s5 = sql.SQL("SELECT s4.*, {rn} AS rn FROM s4").format(rn=rn)
+    # Stored for rejected rows only: the staging table is read several times.
+    out = [base, *(_id(p, i) for p in ("e", "v", "f") for i in idx)]
+    out += [
+        sql.SQL("CASE WHEN rej OR rn > 1 THEN {r} END AS {r}").format(r=_id("r", i))
+        for i, c in enumerate(columns)
+        if _raw_needed(c)
+    ]
 
     return sql.SQL(
         # MATERIALIZED: otherwise the planner inlines each stage into its users and re-evaluates the
         # conversion functions once per reference.
         "CREATE TEMP TABLE {stg} AS WITH s0 AS ({s0}), s1 AS MATERIALIZED ({s1}), "
-        "s2 AS MATERIALIZED ({s2}), s3 AS MATERIALIZED ({s3}), s4 AS ({s4}), s5 AS ({s5}) SELECT s5.*, "
+        "s2 AS MATERIALIZED ({s2}), s3 AS MATERIALIZED ({s3}), s4 AS ({s4}), s5 AS ({s5}) SELECT {out}, "
         "CASE WHEN rej THEN 1 WHEN rn > 1 THEN 2 ELSE 0 END AS status FROM s5"
-    ).format(stg=STAGING, s0=s0, s1=s1, s2=s2, s3=s3, s4=s4, s5=s5)
+    ).format(stg=STAGING, s0=s0, s1=s1, s2=s2, s3=s3, s4=s4, s5=s5, out=j(out))
 
 
 def insert_loaded(side: str, columns: Sequence[Column]) -> sql.Composable:
@@ -192,8 +212,8 @@ def add_keys(side: str, columns: Sequence[Column]) -> list[sql.Composable]:
 
 
 def insert_rejected(columns: Sequence[Column]) -> sql.Composable:
-    """One record per failing value, plus one per duplicate-ID row (column NULL). Reads the staging
-    table, joined to raw_records by primary key only for rows that were rejected."""
+    """One record per failing value, plus one per duplicate-ID row (column NULL). Reads only the
+    staging table: a file reloaded during the build has new raw rows, and these must match the counts."""
     parts: list[sql.Composable] = []
 
     def part(
@@ -201,18 +221,20 @@ def insert_rejected(columns: Sequence[Column]) -> sql.Composable:
     ) -> sql.Composable:
         return sql.SQL(
             "SELECT s.raw_record_id, s.source_file, s.source_row, {c} AS column_name, {v} AS value, "
-            "{reason} AS reason FROM {stg} s JOIN raw_records r ON r.id = s.raw_record_id WHERE {w}"
+            "{reason} AS reason FROM {stg} s WHERE {w}"
         ).format(c=column, v=value, reason=sql.Literal(reason), stg=STAGING, w=where)
 
     for i, c in enumerate(columns):
-        raw = sql.SQL("(r.row_data ->> {k})").format(k=sql.Placeholder(f"k{i}"))
+        raw = sql.SQL("s.{r}").format(r=_id("r", i))
         name = sql.Placeholder(f"k{i}")
         if c.type != "text":
             parts.append(part(sql.SQL("s.{f}").format(f=_id("f", i)), name, raw, "cannot_convert"))
         if _must_be_non_empty(c):
             parts.append(part(sql.SQL("s.{e}").format(e=_id("e", i)), name, raw, "empty_not_allowed"))
     id_parts = [
-        sql.SQL("registry.trim_ws(r.row_data ->> {k})").format(k=sql.Placeholder(f"k{i}"))
+        sql.SQL("s.{v}").format(v=_id("v", i))  # text: the typed value is the trimmed text
+        if c.type == "text"
+        else sql.SQL("registry.trim_ws(s.{r})").format(r=_id("r", i))
         for i, c in enumerate(columns)
         if c.part_of_id
     ]

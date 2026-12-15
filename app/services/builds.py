@@ -5,7 +5,7 @@ Run order, for one job:
   side table clean.ct_<id>_b<job>, no indexes      nothing readable is touched
   stage typed values + flags (one set-based pass)  rows_received counted here
   insert loaded rows, add keys, ANALYZE            indexes after the bulk load
-  swap in ONE transaction                          drop old, rename side, replace rejected, update catalog
+  swap in ONE transaction                          rejected values and catalog, then the rename
 Readers therefore see the previous complete build, or `not_built`, never a half-built table.
 """
 
@@ -24,6 +24,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from app.api.errors import not_found
+from app.db.locks import with_short_locks
 from app.db.repositories import builds, raw, versions
 from app.db.sql import build_sql as bsql
 from app.db.sql import view_sql
@@ -32,6 +33,7 @@ from app.domain.models import Column
 from app.tenancy import TenantContext
 
 log = logging.getLogger(__name__)
+SWAP_TRIES = 40  # about 100 s: longer than any read the service itself allows
 
 
 class _StepTimer:
@@ -206,34 +208,13 @@ class BuildService:
                 conn.execute(stmt)
             step("keys")
 
-            # The swap: one transaction, so readers see the old table or the new one, never neither.
+            # The swap: one transaction, so readers see the old table or the new one, never neither. The
+            # slow part (rejected values) comes first, while readers still use the old table and records;
+            # the part that shuts readers out comes last and only renames things.
             with conn.transaction():
-                # If this version is the active one, a view depends on its table: it has to be dropped
-                # and re-created around the swap, in this same transaction. The dataset row is locked
-                # so an activation cannot interleave.
-                ds = row(
-                    conn,
-                    "SELECT id, active_version FROM registry.datasets WHERE tenant_id = %s AND dataset = %s "
-                    "FOR UPDATE",
-                    (ctx.tenant_id, dataset),
-                )
-                is_active = ds is not None and ds["active_version"] == version
-                if is_active:
-                    conn.execute(view_sql.drop_view(ds["id"]))
-                conn.execute(sql.SQL("DROP TABLE IF EXISTS clean.{t}").format(t=sql.Identifier(f"ct_{ct}")))
-                conn.execute(
-                    sql.SQL("ALTER TABLE clean.{s} RENAME TO {t}").format(
-                        s=sql.Identifier(side), t=sql.Identifier(f"ct_{ct}")
-                    )
-                )
-                if is_active:
-                    conn.execute(view_sql.create_view(ds["id"], ct, cmap))
                 conn.execute("DELETE FROM registry.rejected_values WHERE clean_table_id = %s", (ct,))
                 if rejected:
-                    conn.execute(
-                        bsql.insert_rejected(columns),
-                        {**params, "ct": ct, "version": version},
-                    )
+                    conn.execute(bsql.insert_rejected(columns), {**params, "ct": ct, "version": version})
                 conn.execute(
                     "UPDATE registry.clean_tables SET status = 'ready', column_map = %s, rows_received = %s, "
                     "rows_loaded = %s, rows_rejected = %s, built_at = now() WHERE id = %s",
@@ -244,8 +225,48 @@ class BuildService:
                     "rows_loaded = %s, rows_rejected = %s, finished_at = now() WHERE id = %s",
                     (received, loaded, rejected, job_id),
                 )
+                step("rejected")
+                try:
+                    with_short_locks(
+                        conn,
+                        lambda: self._swap_table(conn, ctx, dataset, version, ct, side, cmap),
+                        SWAP_TRIES,
+                    )
+                except psycopg.errors.LockNotAvailable:
+                    raise BuildFailed(
+                        "The build was ready, but the table it replaces stayed in use. The previous build is "
+                        "still readable; start the build again when fewer long reads are running."
+                    ) from None
             step("swap")
             state.side = None  # renamed to ct_<id>: it is the live table now, not something to drop
         finally:
             conn.execute("DROP TABLE IF EXISTS pg_temp.stg")
             conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_name,))
+
+    def _swap_table(
+        self,
+        conn: psycopg.Connection,
+        ctx: TenantContext,
+        dataset: str,
+        version: int,
+        ct: int,
+        side: str,
+        cmap: list[dict[str, Any]],
+    ) -> None:
+        # If this version is the active one, a view depends on its table: it has to be dropped and
+        # re-created around the swap, in this same transaction. The dataset row is locked so an
+        # activation cannot interleave.
+        ds = row(
+            conn,
+            "SELECT id, active_version FROM registry.datasets WHERE tenant_id = %s AND dataset = %s "
+            "FOR UPDATE",
+            (ctx.tenant_id, dataset),
+        )
+        is_active = ds is not None and ds["active_version"] == version
+        table = sql.Identifier(f"ct_{ct}")
+        if is_active:
+            conn.execute(view_sql.drop_view(ds["id"]))
+        conn.execute(sql.SQL("DROP TABLE IF EXISTS clean.{t}").format(t=table))
+        conn.execute(sql.SQL("ALTER TABLE clean.{s} RENAME TO {t}").format(s=sql.Identifier(side), t=table))
+        if is_active:
+            conn.execute(view_sql.create_view(ds["id"], ct, cmap))

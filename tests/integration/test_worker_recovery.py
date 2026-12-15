@@ -83,9 +83,17 @@ def test_a_job_whose_worker_lost_its_connection_is_run_again(gv, runner, dataset
 
 
 def _worker_pid(c: psycopg.Connection) -> int:
-    return c.execute(
-        "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%active_version%'"
-    ).fetchone()[0]
+    found: list[tuple] = []  # between two tries for the lock, the worker is not waiting on it
+
+    def look() -> bool:
+        found[:] = c.execute(
+            "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND query LIKE '%active_version%'"
+        ).fetchall()
+        return bool(found)
+
+    wait_for(look)
+    return found[0][0]
 
 
 def test_shutdown_queues_a_long_build_again_and_the_next_start_runs_it(gv, runner, dataset, raw_dsn) -> None:

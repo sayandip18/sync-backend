@@ -21,6 +21,7 @@ WHITESPACE = " \t\n\r\f\v"
 INTEGER_RE = re.compile(r"[+-]?[0-9]+")
 DECIMAL_RE = re.compile(r"[+-]?([0-9]+(\.[0-9]+)?|\.[0-9]+)")
 LEADING_ZERO_RE = re.compile(r"[+-]?0[0-9]")  # `000123`, `07.5`, `-007`; not `0` or `0.5`
+DECIMAL_MAX_LEN = 1000  # keeps numeric casts bounded; far beyond any school value
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1  # integer columns are bigint: out of range is a failure
 
 TRUE_WORDS = frozenset({"y", "yes", "true", "t", "1"})
@@ -59,10 +60,17 @@ def convert(raw: str, type_: str, fmt: str | None = None) -> Converted:
     if type_ == "integer":
         if not INTEGER_RE.fullmatch(t):
             return FAILED
-        n = int(t)
+        # Strip the sign and leading zeros first: int() raises on thousands of digits, and bigint
+        # holds at most 19 significant ones.
+        digits = t.lstrip("+-").lstrip("0") or "0"
+        if len(digits) > 19:
+            return FAILED
+        n = -int(digits) if t.startswith("-") else int(digits)
         return Converted(True, n) if INT_MIN <= n <= INT_MAX else FAILED
     if type_ == "decimal":
-        return Converted(True, Decimal(t)) if DECIMAL_RE.fullmatch(t) else FAILED
+        if len(t) > DECIMAL_MAX_LEN or not DECIMAL_RE.fullmatch(t):
+            return FAILED
+        return Converted(True, Decimal(t))
     if type_ == "boolean":
         w = t.lower()
         if w in TRUE_WORDS:

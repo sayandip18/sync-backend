@@ -155,3 +155,10 @@ def test_threshold_boundaries(failed: int, checked: int, ok: bool) -> None:
 def test_failure_rate() -> None:
     assert c.failure_rate(1, 4) == 0.25
     assert c.failure_rate(0, 0) == 0.0
+
+
+def test_very_long_digit_strings_do_not_crash() -> None:
+    assert not c.convert("1" * 5000, "integer").ok  # int() would raise past 4300 digits
+    assert c.convert("0" * 5000 + "7", "integer") == c.Converted(True, 7)  # zeros are not digits
+    assert not c.convert("1" * 1001, "decimal").ok  # decimals are capped at 1000 characters
+    assert c.convert("1" * 1000, "decimal").ok

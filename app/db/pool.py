@@ -5,6 +5,7 @@ from __future__ import annotations
 from psycopg_pool import ConnectionPool
 
 
-def create_pool(dsn: str, min_size: int = 2, max_size: int = 10) -> ConnectionPool:
+def create_pool(dsn: str, min_size: int = 2, max_size: int = 10, timeout: float = 5) -> ConnectionPool:
     # open=False: the app opens it in its lifespan so import has no side effects.
-    return ConnectionPool(dsn, min_size=min_size, max_size=max_size, open=False)
+    # timeout: how long a request waits for a connection before it is told to retry (503).
+    return ConnectionPool(dsn, min_size=min_size, max_size=max_size, timeout=timeout, open=False)

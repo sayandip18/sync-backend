@@ -8,9 +8,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import psycopg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from psycopg_pool import PoolTimeout
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.logging import request_id_var
@@ -27,6 +29,7 @@ _TITLES = {
     409: "Conflict",
     422: "Invalid request",
     500: "Internal server error",
+    503: "Busy, try again",
 }
 
 
@@ -54,8 +57,21 @@ def not_found(what: str) -> ProblemError:
     return ProblemError(404, "not_found", f"{what} was not found.")
 
 
+class Busy(ProblemError):
+    """Nothing is wrong with the request; there is no room for it right now. 503 with Retry-After."""
+
+    def __init__(self, detail: str, code: str = "busy", retry_after: int = 5) -> None:
+        super().__init__(503, code, detail)
+        self.retry_after = retry_after
+
+
 def problem_response(
-    status: int, code: str, title: str, detail: str, extra: dict[str, Any] | None = None
+    status: int,
+    code: str,
+    title: str,
+    detail: str,
+    extra: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     body: dict[str, Any] = {
         "type": TYPE_BASE + code,
@@ -69,7 +85,7 @@ def problem_response(
         body,
         status_code=status,
         media_type=PROBLEM_JSON,
-        headers={"X-Request-ID": request_id_var.get()},
+        headers={"X-Request-ID": request_id_var.get(), **(headers or {})},
     )
 
 
@@ -84,7 +100,19 @@ def _validation_detail(exc: RequestValidationError) -> str:
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ProblemError)
     async def _problem(_: Request, exc: ProblemError) -> JSONResponse:
-        return problem_response(exc.status, exc.code, exc.title, exc.detail, exc.extra)
+        headers = {"Retry-After": str(exc.retry_after)} if isinstance(exc, Busy) else None
+        return problem_response(exc.status, exc.code, exc.title, exc.detail, exc.extra, headers)
+
+    @app.exception_handler(PoolTimeout)
+    async def _pool_full(request: Request, exc: PoolTimeout) -> JSONResponse:
+        log.warning("no database connection was free in time")
+        return await _problem(request, Busy("The service is busy. Nothing was changed; try again shortly."))
+
+    @app.exception_handler(psycopg.errors.QueryCanceled)
+    async def _too_slow(request: Request, exc: psycopg.errors.QueryCanceled) -> JSONResponse:
+        log.warning("a query hit its time limit", exc_info=exc)
+        detail = "This took longer than the service allows, so it was stopped and nothing was changed."
+        return await _problem(request, Busy(detail + " Try again when it is quieter.", "timed_out", 60))
 
     @app.exception_handler(RequestValidationError)
     async def _validation(request: Request, exc: RequestValidationError) -> JSONResponse:

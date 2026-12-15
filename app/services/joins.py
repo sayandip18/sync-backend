@@ -109,16 +109,20 @@ def _missing_column(s: SideSpec, version: int) -> ProblemError:
 
 def _stats(conn: psycopg.Connection, left: _Side, right: _Side) -> dj.JoinStats:
     assert left.physical and right.physical and left.clean_table_id and right.clean_table_id
+    # One join of the two grouped sides answers both "how many left rows match" and "does any match more
+    # than once". Asking the second with its own EXISTS let the planner pick a nested loop, which is
+    # quadratic when the right side repeats and nothing matches (24 s at 10,000 values a side).
     q = sql.SQL(
         "WITH lc AS (SELECT {lc} AS v, count(*) AS n FROM clean.{lt} WHERE {lc} IS NOT NULL GROUP BY 1), "
-        "rc AS (SELECT {rc} AS v, count(*) AS n FROM clean.{rt} WHERE {rc} IS NOT NULL GROUP BY 1) "
+        "rc AS (SELECT {rc} AS v, count(*) AS n FROM clean.{rt} WHERE {rc} IS NOT NULL GROUP BY 1), "
+        "m AS (SELECT sum(lc.n) AS matched, bool_or(rc.n > 1) AS doubled FROM lc JOIN rc USING (v)) "
         "SELECT (SELECT count(*) FROM clean.{lt}) AS left_rows, "
         "(SELECT count(*) FROM clean.{rt}) AS right_rows, "
         "NOT EXISTS (SELECT 1 FROM lc WHERE n > 1) AS left_unique, "
         "NOT EXISTS (SELECT 1 FROM rc WHERE n > 1) AS right_unique, "
         "COALESCE((SELECT sum(n) FROM lc), 0)::bigint AS left_non_empty, "
-        "COALESCE((SELECT sum(lc.n) FROM lc JOIN rc USING (v)), 0)::bigint AS left_matched, "
-        "EXISTS (SELECT 1 FROM lc JOIN rc USING (v) WHERE rc.n > 1) AS double_counts"
+        "COALESCE((SELECT matched FROM m), 0)::bigint AS left_matched, "
+        "COALESCE((SELECT doubled FROM m), false) AS double_counts"
     ).format(
         lc=sql.Identifier(left.physical),
         rc=sql.Identifier(right.physical),

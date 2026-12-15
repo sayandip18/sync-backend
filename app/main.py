@@ -29,7 +29,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        pool = create_pool(settings.database_url, settings.pool_min_size, settings.pool_max_size)
+        pool = create_pool(
+            settings.database_url,
+            settings.pool_min_size,
+            settings.pool_max_size,
+            settings.pool_timeout_seconds,
+        )
         pool.open(wait=True)
         app.state.pool = pool
         app.state.tenants = TenantDirectory.load(settings.tenants_file)

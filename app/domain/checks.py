@@ -43,9 +43,7 @@ class CheckResult:
     checked: int
     failed: int
     sample_rows: tuple[RowRef, ...] = ()
-    failing_values: tuple[
-        FailingValue, ...
-    ] = ()  # kept in the stored JSON, not in the API response
+    failing_values: tuple[FailingValue, ...] = ()  # kept in the stored JSON, not in the API response
 
     @property
     def failure_rate(self) -> float:

@@ -85,8 +85,7 @@ def validate_columns(columns: Sequence[Column]) -> list[str]:
             errors.append(f"column '{c.source_name}': unknown type '{c.type}'")
         if c.type == "date" and (c.format is None or c.format not in dates.FORMATS):
             errors.append(
-                f"column '{c.source_name}': a date column needs a format, one of "
-                + ", ".join(dates.FORMATS)
+                f"column '{c.source_name}': a date column needs a format, one of " + ", ".join(dates.FORMATS)
             )
         if c.confidence is not None and not 0 <= c.confidence <= 1:
             errors.append(f"column '{c.source_name}': confidence must be between 0 and 1")
@@ -99,9 +98,7 @@ def validate_columns(columns: Sequence[Column]) -> list[str]:
     return errors
 
 
-def apply_overrides(
-    columns: Sequence[Column], overrides: Sequence[Mapping[str, Any]]
-) -> list[Column]:
+def apply_overrides(columns: Sequence[Column], overrides: Sequence[Mapping[str, Any]]) -> list[Column]:
     """Merge approver changes into the suggestion by source_name; only the fields given change."""
     by_name = {c.source_name: c for c in columns}
     for o in overrides:

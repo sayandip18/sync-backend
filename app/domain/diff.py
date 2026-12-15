@@ -14,9 +14,7 @@ from typing import Any
 
 from app.domain.models import Column
 
-ChangeType = (
-    str  # first_version | column_added | column_removed | column_renamed | type_widened | other
-)
+ChangeType = str  # first_version | column_added | column_removed | column_renamed | type_widened | other
 
 
 def canonical_column(c: Column) -> dict[str, Any]:
@@ -24,9 +22,7 @@ def canonical_column(c: Column) -> dict[str, Any]:
         "source_name": c.source_name,
         "meaning": c.meaning,
         "type": c.type,
-        "format": c.format
-        if c.type == "date"
-        else None,  # a format on a non-date column means nothing
+        "format": c.format if c.type == "date" else None,  # a format on a non-date column means nothing
         "can_be_empty": c.can_be_empty,
         "part_of_id": c.part_of_id,
         "empty_values": sorted(set(c.empty_values)),
@@ -38,9 +34,7 @@ def canonical_design(columns: Sequence[Column]) -> list[dict[str, Any]]:
 
 
 def design_hash(columns: Sequence[Column]) -> str:
-    blob = json.dumps(
-        canonical_design(columns), sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
+    blob = json.dumps(canonical_design(columns), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -70,9 +64,7 @@ def _is_widening(old: dict[str, Any], new: dict[str, Any]) -> bool:
     """integer -> decimal with every other field unchanged."""
     if old["type"] != "integer" or new["type"] != "decimal":
         return False
-    return {k: v for k, v in old.items() if k != "type"} == {
-        k: v for k, v in new.items() if k != "type"
-    }
+    return {k: v for k, v in old.items() if k != "type"} == {k: v for k, v in new.items() if k != "type"}
 
 
 def diff(previous: Sequence[Column] | None, new: Sequence[Column]) -> Change:
@@ -109,15 +101,11 @@ def diff(previous: Sequence[Column] | None, new: Sequence[Column]) -> Change:
 
     reasons: list[str] = []
     if change_type == "other":
-        reasons.append(
-            "the change is not a simple add, remove, rename or integer-to-decimal widening"
-        )
+        reasons.append("the change is not a simple add, remove, rename or integer-to-decimal widening")
     if change_type != "column_renamed":
         dropped = [n for n in removed if not old[n]["can_be_empty"]]
         if dropped:
-            reasons.append(
-                "removes column(s) that were not allowed to be empty: " + ", ".join(dropped)
-            )
+            reasons.append("removes column(s) that were not allowed to be empty: " + ", ".join(dropped))
 
     # The ID is the set of ID columns. A renamed ID column is still the same ID.
     rename_map = {renamed[0]: renamed[1]} if renamed else {}
@@ -125,8 +113,7 @@ def diff(previous: Sequence[Column] | None, new: Sequence[Column]) -> Change:
     new_ids = {n for n, d in cur.items() if d["part_of_id"]}
     if old_ids != new_ids:
         reasons.append(
-            "changes which columns form the ID: "
-            f"{sorted(old_ids) or 'none'} -> {sorted(new_ids) or 'none'}"
+            f"changes which columns form the ID: {sorted(old_ids) or 'none'} -> {sorted(new_ids) or 'none'}"
         )
 
     return Change(

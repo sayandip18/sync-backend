@@ -25,9 +25,7 @@ class IdEvaluation:
     rows: int
     empty: tuple[RowRef, ...]  # rows where any ID column is empty
     full: int  # rows with a complete ID (the denominator of id_unique)
-    repeats: tuple[
-        tuple[RowRef, str], ...
-    ]  # rows whose ID repeats an earlier row, with the ID shown
+    repeats: tuple[tuple[RowRef, str], ...]  # rows whose ID repeats an earlier row, with the ID shown
 
 
 def id_label(parts: Sequence[str]) -> str:

@@ -28,9 +28,10 @@ def test_service_tables_exist_and_raw_records_untouched(migrated_dsn: str) -> No
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = 'registry'"
             )
         }
+        # Only foreign keys matter: raw_records' own primary key may exist (the fixture creates it).
         fks = c.execute(
-            "SELECT count(*) FROM information_schema.constraint_column_usage"
-            " WHERE table_name = 'raw_records'"
+            "SELECT count(*) FROM pg_constraint WHERE contype = 'f' "
+            "AND confrelid = to_regclass('raw_records')"
         ).fetchone()
     assert {
         "datasets",

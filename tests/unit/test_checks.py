@@ -75,9 +75,7 @@ def test_ab_marks_need_review_then_pass_when_declared_empty() -> None:
 
 
 def test_failures_are_recorded_with_value_and_row() -> None:
-    res, _ = run(
-        [col("Marks", "marks", "integer")], [{"Marks": "1"}, {"Marks": "x"}, {"Marks": "y"}]
-    )
+    res, _ = run([col("Marks", "marks", "integer")], [{"Marks": "1"}, {"Marks": "x"}, {"Marks": "y"}])
     r = get(res, "type_cast", "Marks")
     assert [(v.ref.source_row, v.value) for v in r.failing_values] == [(2, "x"), (3, "y")]
     assert [s.source_row for s in r.sample_rows] == [2, 3]
@@ -278,9 +276,7 @@ def test_column_checks_come_in_suggestion_order_then_table_checks() -> None:
 
 
 def test_missing_source_column_is_rejected() -> None:
-    res, d = run(
-        [col("Nope", "marks", "integer", can_be_empty=True), col("A", "student_name")], [{"A": "x"}]
-    )
+    res, d = run([col("Nope", "marks", "integer", can_be_empty=True), col("A", "student_name")], [{"A": "x"}])
     assert not get(res, "column_exists", "Nope").passed and d == "rejected"
 
 

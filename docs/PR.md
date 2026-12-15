@@ -1,0 +1,90 @@
+# SchoolSync: pull request notes
+
+_Written for: reviewers of the `feat/sync-service` pull request. This file grows with the work; it is
+the source for the PR description (AGENTS.md: "every assumption made")._
+
+## Gaps the contract leaves open
+
+`openapi.yaml` and the brief settle most behaviour. Where they are silent, the service does what is
+listed here. Each item says what was chosen and what to change if a reviewer disagrees. Items marked
+**(DESIGN 15.2)** were already open in the design document.
+
+### Conversion and dates (`app/domain/conversion.py`, `dates.py`)
+
+| # | Gap | Chosen behaviour | If you disagree |
+|---|-----|------------------|-----------------|
+| 1 | How big may an `integer` be? | Integer columns are `bigint`. A value outside the bigint range (more than 19 significant digits, or beyond +/-9.22e18) fails conversion (`cannot_convert`) in both the check and the build. A decimal longer than 1,000 characters also fails. | Otherwise Python would accept a value that PostgreSQL cannot store and a build would crash mid-way. Widen the column type to `numeric` to allow it. |
+| 2 | Does `5.` count as a decimal? | No. Decimals are `[+-]?digits[.digits]` or `[+-]?.digits`. | One regex in `conversion.py` and its SQL twin. |
+| 3 | Are short dates accepted (`5/7/2026`)? | No. Dates match the format exactly: `DD`, `MM` are two digits, `YYYY` is four. | Relax the per-format regexes in `dates.py`. |
+| 4 | Is the month in `DD-Mon-YYYY` case-sensitive? | No. `05-JUL-2026` and `05-Jul-2026` both convert. | Make the pattern case-sensitive. |
+| 5 | Does `0000` or month 13 count as a real date? | No. A date must exist in the calendar (year 1 to 9999). | n/a |
+| 6 | What is "whitespace" when trimming? | Space, tab, newline, carriage return, form feed, vertical tab only. Python and PostgreSQL agree because the set is explicit. | Other Unicode spaces (for example a no-break space) are not trimmed. |
+| 7 | Leading zeros: how strict? | A value whose trimmed text starts with an optional sign, a `0`, then a digit is flagged (`000123`, `07.5`, `-007`, and also `05x`). It is counted for every non-empty value of an integer or decimal column, whether or not the value converts. | Anchor the pattern to whole numeric values if `05x` should not count. |
+
+### Checks, decision and ID (`app/domain/checks.py`, `ids.py`)
+
+| # | Gap | Chosen behaviour |
+|---|-----|------------------|
+| 8 | A design with no `part_of_id` column | `id_present` fails, so the suggestion is `needs_review` (never auto-approved). |
+| 9 | `leading_zeros` / `not_empty` denominators | `leading_zeros` checked = non-empty values; `not_empty` checked = all rows (as the contract says). |
+| 10 | `date_ambiguous` when nothing converts | `checked = 0` passes: there is nothing to be ambiguous about (the type check reports the failure). |
+| 11 | What is the "ID" compared as? | The check compares trimmed **text** of each ID column, so `000123` and `123` differ. The build compares the **typed** values it stores (see build notes below). |
+| 12 | Stored failing values | Every failing value is stored with its row, up to 5,000 per check (`FAILING_VALUES_CAP`) so one wrong column cannot put 250,000 values in a JSON document. Counts are always exact. |
+
+### Versions (`app/domain/diff.py`)
+
+| # | Gap | Chosen behaviour |
+|---|-----|------------------|
+| 13 | `confidence` and column order | Ignored by the design hash and the diff. A confidence-only change creates no new version. **(DESIGN 15.2 #1)** |
+| 14 | `empty_values` order and repeats | Sorted and de-duplicated before hashing. A `format` on a non-date column is ignored. |
+| 15 | Rename plus another field change on the renamed column | Still `column_renamed`: the contract only asks for the same `meaning` and `type`. Any change to a *different* column alongside a rename makes it `other`. |
+| 16 | Does a rename count as "removing a required column"? | No. Renaming a column that was not allowed to be empty does not force review, and renaming an ID column keeps the ID unchanged. |
+| 17 | Added column that is part of the ID | Changes the ID set, so it needs a person even though `column_added` is otherwise automatic. |
+
+### Approval, versions list and joins
+
+| # | Gap | Chosen behaviour |
+|---|-----|------------------|
+| 18 | Approving a `rejected` suggestion | 409. **(DESIGN 15.2 #2)** |
+| 19 | Override naming a column not in the suggestion | 422. **(DESIGN 15.2 #2)** |
+| 20 | `GET versions` for a dataset with raw rows and no versions | 200 with `versions: []`; no raw rows is 404. **(DESIGN 15.2 #3)** |
+| 21 | Rollback of a non-active version, or with no earlier version | 409. **(DESIGN 15.2 #4)** |
+| 22 | Join `match_rate` with no non-empty left values | 0, so the decision is `unsafe`. **(DESIGN 15.2 #5)** |
+| 23 | Join threshold | `safe` needs `match_rate >= 0.95` (inclusive, computed in exact integers) and `double_counts == false`. |
+
+### Suggestions, approval and the API surface (`app/services/suggestions.py`, `app/api/`)
+
+| # | Gap | Chosen behaviour |
+|---|-----|------------------|
+| 24 | `tenant_id` in the body differs from the path | 422 (`invalid_suggestion`). Checked after auth, so another tenant still gets 404 first. |
+| 25 | What does `change_type` show on a `needs_review` or `rejected` result? | The change against the latest version, so a person can see why review was forced. It is `null` only when the design is identical to the latest version. |
+| 26 | Auto-approve races a concurrent save | The version save re-diffs under the dataset lock. If the latest design moved and the change now needs a person, the suggestion is downgraded to `needs_review` instead of being saved. |
+| 27 | A 409 on approval | `type` ends `checks_failed` (data check still failing), `already_approved`, or `not_approvable` (rejected). The new result is in `result` for `checks_failed` only; the stored suggestion is left untouched. |
+| 28 | Override that makes the design invalid (for example `type: date` with no `format`) | 422 `invalid_override`, same as an unknown column. |
+| 29 | `approved_by` missing | Allowed; `decided_by` is stored as null. |
+| 30 | Unknown, malformed or cross-tenant suggestion/job id | 404, including text that is not a UUID. |
+
+### Builds, rows and rejected values (`app/services/builds.py`, `clean_data.py`)
+
+| # | Gap | Chosen behaviour |
+|---|-----|------------------|
+| 31 | What is a duplicate ID at build time? | Rows are compared on the **typed** values of the ID columns, because the clean table's primary key is on those. So with an integer ID, `01` and `1` collide and the later row is rejected as `duplicate_id`. The check compares trimmed text; the two only differ for a typed ID that an approver already accepted a leading-zero flag on. |
+| 32 | `value` for a `duplicate_id` record | The repeated ID as text (for a composite ID, parts joined with ` \| `). The contract allows null; this is more useful. |
+| 33 | Order of `/rejected` | `source_file`, `source_row`, `column` using byte (code point) order, with the `duplicate_id` record (column null) last in its row. The `C` collation is set on the columns, because the database default collation would sort `_` and capitals differently from Python. |
+| 34 | Order of `/rows` | `source_file` then `source_row`, same code point order. |
+| 35 | A second `POST builds` while one is queued | Returns the queued job's id, no second job. A build already *running* does not block a new request: the new job waits behind an advisory lock on (tenant, dataset, version). |
+| 36 | A rebuild fails | The previous complete table stays readable. A version that never built successfully reports `not_built`. |
+| 37 | Service restarts mid-build | On startup, jobs left `running` are marked `failed` ("start the build again") and orphaned side tables are dropped. They are not re-queued, so a build that crashes the process cannot loop. |
+| 38 | `GET rows` without `version` | Active version if one was activated (bonus), otherwise the highest version with a completed build, else 409 `not_built`. |
+| 39 | `GET rows/rejected` for a version that does not exist | 404. For one that exists but has no completed build: 409 `not_built`. |
+| 40 | JSON form of `decimal` | A JSON number: an integer when the value is whole (`100`), otherwise a float (`7.5`). |
+| 41 | `limit` outside 1..1000, or a tampered cursor | 422 (`invalid_request`, `invalid_cursor`). |
+| 42 | Build counts | `rows_rejected` counts distinct rows; `/rejected` has one record per failing value, so it can be longer. |
+
+### Performance notes (not contract gaps)
+
+- Green Valley `attendance` (250,000 rows) builds in about 11 s here (target < 60 s). The first
+  suggestion check on that table takes about 10 s because it converts every value once; it is
+  synchronous by contract. Optimising that is on the "what I'd do next" list.
+- `MATERIALIZED` on the staging CTEs and a raised `work_mem` for the staging step matter a lot: without
+  them the planner re-evaluates the conversion functions per reference and the sort spills to disk.

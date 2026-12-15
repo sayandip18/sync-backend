@@ -28,8 +28,6 @@ def test_domain_imports_no_framework_or_database_code() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 names = [node.module]
             offenders += [
-                f"{path.name}: {n}"
-                for n in names
-                if any(n == f or n.startswith(f + ".") for f in FORBIDDEN)
+                f"{path.name}: {n}" for n in names if any(n == f or n.startswith(f + ".") for f in FORBIDDEN)
             ]
     assert offenders == []

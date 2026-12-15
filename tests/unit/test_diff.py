@@ -39,9 +39,7 @@ def test_empty_values_order_and_duplicates_do_not_matter() -> None:
 
 
 def test_format_on_non_date_is_ignored() -> None:
-    assert design_hash([col("N", "student_name", format="x")]) == design_hash(
-        [col("N", "student_name")]
-    )
+    assert design_hash([col("N", "student_name", format="x")]) == design_hash([col("N", "student_name")])
 
 
 def test_hash_differs_on_any_real_change() -> None:
@@ -140,7 +138,4 @@ def test_add_and_remove_that_is_not_a_rename_is_other() -> None:
 
 
 def test_added_plus_changed_is_other() -> None:
-    assert (
-        diff([A, B], [A, col("Marks", "marks", "decimal"), col("R", "remarks")]).change_type
-        == "other"
-    )
+    assert diff([A, B], [A, col("Marks", "marks", "decimal"), col("R", "remarks")]).change_type == "other"

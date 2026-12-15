@@ -80,3 +80,18 @@ class BuildIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     version: StrictInt
+
+
+class JoinSideIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    dataset: StrictStr
+    column: Meaning
+    version: StrictInt | None = None
+
+
+class JoinIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    left: JoinSideIn
+    right: JoinSideIn

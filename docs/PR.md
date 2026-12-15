@@ -88,3 +88,23 @@ listed here. Each item says what was chosen and what to change if a reviewer dis
   synchronous by contract. Optimising that is on the "what I'd do next" list.
 - `MATERIALIZED` on the staging CTEs and a raised `work_mem` for the staging step matter a lot: without
   them the planner re-evaluates the conversion functions per reference and the sort spills to disk.
+
+### Joins (`app/services/joins.py`, `app/domain/joins.py`)
+
+| # | Gap | Chosen behaviour |
+|---|-----|------------------|
+| 43 | Which error comes first? | Dataset or version missing: 404. Column not in that version: 422 `unknown_column`. Types differ: 422 `type_mismatch`. Then a side with no completed build: 409 `not_built`. With no `version` given, "no completed build" is found first (there is no version to look the column up in), so that case is 409. |
+| 44 | What is `left_rows`? | Every row of the left clean table, empties included. `match_rate`, `left_unique` and `right_unique` use only non-empty values. |
+| 45 | `double_counts` vs `right_unique` | Independent, as the contract defines them. A right side with repeats nobody on the left points at is not unique but does not double-count, so it can still be `safe`. |
+| 46 | A column's meaning appears in a version but its table was built from an older column set | Not possible: a version's design is immutable and a clean table is built from exactly one version. |
+
+### Where the design document and the data disagree
+
+DESIGN section 3 says `attendance -> students` on `student_id` is many-to-one and safe because "the
+clean students table has a unique ID". With the approvals the public test fixtures make for Green
+Valley `students` (ID = `Roll_No` + `Section`, so both `000417` rows load), `student_id` is **not**
+unique in the clean table. Attendance rows for `000417` do match two student rows, so the service
+reports `double_counts: true` and `unsafe`. That is what R16 requires (the decision comes from the
+data), and it agrees with the public test that expects `right_unique: false` for Green Valley
+students. If the approver instead made `Roll_No` alone the ID, the later `000417` row would be rejected
+as `duplicate_id` and the join would be safe. Sunrise `exam_marks -> students` is safe either way.

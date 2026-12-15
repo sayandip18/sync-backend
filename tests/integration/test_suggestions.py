@@ -254,3 +254,25 @@ def test_unknown_suggestion_id_is_404(gv) -> None:
     assert gv.get("/suggestions/not-a-uuid").status_code == 404
     assert gv.get("/suggestions/00000000-0000-0000-0000-000000000000").status_code == 404
     assert gv.post("/suggestions/00000000-0000-0000-0000-000000000000/approve", {}).status_code == 404
+
+
+def test_term2_style_id_change_to_a_non_unique_id_needs_review_and_cannot_be_approved(
+    gv, make_dataset
+) -> None:
+    rows = [{"Adm": f"A{i % 5}", "Day": str(i // 5), "P": "Y"} for i in range(50)]
+    ds = make_dataset(GV, rows)
+    v1 = [
+        col("Adm", "student_id", pid=True),
+        col("Day", "marks", "integer", pid=True),
+        col("P", "attendance_status", "boolean"),
+    ]
+    assert gv.suggest(ds, v1)["version"] == 1
+    v2 = [col("Adm", "student_id", pid=True), col("Day", "marks", "integer"), v1[2]]
+    res = gv.suggest(ds, v2)
+    assert (res["decision"], res["change_type"]) == ("needs_review", "other")
+    assert check(res, "id_unique")["failed"] == 45
+    out = gv.approve(res["suggestion_id"], expect=409)
+    assert out["type"].endswith("checks_failed")
+    # Putting the ID back is allowed: same design as version 1, so no new version.
+    fixed = gv.approve(res["suggestion_id"], [{"source_name": "Day", "part_of_id": True}])
+    assert fixed["version"] == 1 and fixed["change_type"] is None

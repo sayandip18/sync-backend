@@ -101,7 +101,7 @@ Traps in the data that the checks and tests must handle:
 
 Join expectations, since checks run on the clean tables:
 
-- `attendance` → `students` on `student_id` is many-to-one. It is safe when `match_rate` is at least 0.95 because the clean students table has a unique ID.
+- `attendance` → `students` on `student_id` is many-to-one, and it is safe (when `match_rate` is at least 0.95) only if the clean students table has a unique `student_id`. That depends on the approved ID. With `Roll_No` alone as the ID, the later `000417` row is rejected as `duplicate_id` and the join is safe. With `Roll_No` + `Section` as the ID (what the public test fixtures approve), both `000417` rows load, `student_id` repeats, attendance rows for `000417` match two student rows, and the join is `unsafe` (`double_counts: true`). The data decides, never the table names (R15, R16).
 - `students` → `exam_marks` on `student_id` double-counts (one student matches many marks rows), so it is `unsafe`. `exam_marks` → `students` is the safe direction.
 - `students.class` → `classes.class` double-counts, since a class has several sections, so it is `unsafe`.
 

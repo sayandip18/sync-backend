@@ -15,7 +15,7 @@ from typing import Any
 
 from psycopg import sql
 
-from app.db.sql.exprs import ORDER, converted, empty, params
+from app.db.sql.exprs import ORDER, converted, date_parts, empty, params
 from app.domain.models import Column
 
 PHYSICAL_TYPES = {
@@ -82,12 +82,21 @@ def staging_query(columns: Sequence[Column]) -> sql.Composable:
             for i in idx
         )
     )
-    s1 = sql.SQL("SELECT s0.*, {es} FROM s0").format(
-        es=j(sql.SQL("{e} AS {a}").format(e=empty(i, _id("r", i)), a=_id("e", i)) for i in idx)
-    )
+    s1_cols = [sql.SQL("{e} AS {a}").format(e=empty(i, _id("r", i)), a=_id("e", i)) for i in idx]
+    # Dates: parse the shape once (dp); the typed value is arithmetic on it.
+    s1_cols += [
+        sql.SQL("{p} AS {a}").format(p=date_parts(i, _id("r", i)), a=_id("dp", i))
+        for i, c in enumerate(columns)
+        if c.type == "date"
+    ]
+    s1 = sql.SQL("SELECT s0.*, {es} FROM s0").format(es=j(s1_cols))
 
     def typed(i: int, c: Column) -> sql.Composable:
-        conv = converted(i, c, _id("r", i))
+        conv = (
+            sql.SQL("registry._ymd_date({p})").format(p=_id("dp", i))
+            if c.type == "date"
+            else converted(i, c, _id("r", i))
+        )
         value = conv if conv is not None else sql.SQL("registry.trim_ws({r})").format(r=_id("r", i))
         return sql.SQL("CASE WHEN {e} THEN NULL ELSE {v} END AS {a}").format(
             e=_id("e", i), v=value, a=_id("v", i)

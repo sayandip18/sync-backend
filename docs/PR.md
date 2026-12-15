@@ -83,11 +83,27 @@ listed here. Each item says what was chosen and what to change if a reviewer dis
 
 ### Performance notes (not contract gaps)
 
-- Green Valley `attendance` (250,000 rows) builds in about 11 s here (target < 60 s). The first
-  suggestion check on that table takes about 10 s because it converts every value once; it is
-  synchronous by contract. Optimising that is on the "what I'd do next" list.
-- `MATERIALIZED` on the staging CTEs and a raised `work_mem` for the staging step matter a lot: without
-  them the planner re-evaluates the conversion functions per reference and the sort spills to disk.
+Measured on a laptop (Windows, PostgreSQL 16 defaults apart from the per-statement `work_mem` below),
+Green Valley `attendance`, `python scripts/benchmark.py`. Numbers vary by about 20% between runs.
+
+| Rows | Suggestion check | Build (stage / insert / keys / swap) | Target |
+|------|------------------|--------------------------------------|--------|
+| 250,000 (the seed) | 8-10 s | 10-13 s (5-6 / 2 / 2-3 / 0.5-1.6) | build < 60 s |
+| 90,000 (Sunrise) | 3-4 s | 3-4 s | n/a |
+| 2,500,000 (10x, `--scale 10`) | 101 s | 115 s (65 / 26 / 19 / 5) | n/a |
+
+- Scaling is linear: 10x the rows costs about 10x the time, with no step blowing up. Keyset pages stay
+  at 2-3 ms on the 2.5M-row table because `/rows` walks the `(source_file, source_row)` index.
+- What mattered: `MATERIALIZED` staging CTEs (otherwise the planner re-evaluates the conversion
+  functions once per reference: 22 s instead of 3 s), a raised `work_mem` for the staging sort (the
+  duplicate-ID window sorts every row; at the 4 MB default it spills to disk), keys added after the
+  load, and parsing each date's shape once.
+- What did not: rewriting the date functions in pure SQL. A SQL function with a `FROM` clause cannot be
+  inlined and was 5x slower per call than a thin plpgsql shell; see migration 002/003 comments.
+- The suggestion check is synchronous by contract, so at 10x it takes minutes. That is the first thing
+  to change at that scale (profile a sample, or make the check a job); noted for the ADR.
+- Job claiming is fair across tenants and capped per tenant (`BUILD_MAX_PER_TENANT`); covered by
+  `tests/integration/test_job_claiming.py`.
 
 ### Joins (`app/services/joins.py`, `app/domain/joins.py`)
 

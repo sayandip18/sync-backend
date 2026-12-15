@@ -37,6 +37,16 @@ def converted(i: int, col: Column, value: sql.Composable | None = None) -> sql.C
     return None
 
 
+def date_parts(i: int, value: sql.Composable) -> sql.Composable:
+    """[year, month, day] spelled by the value under the column's format, or NULL on a shape mismatch.
+
+    Parsed once per value; registry._ymd_date and _ymd_ambiguous derive everything else from it.
+    """
+    return sql.SQL("registry._date_parts(registry.trim_ws({v}), {f})").format(
+        v=value, f=sql.Placeholder(f"f{i}")
+    )
+
+
 def params(tenant: str, dataset: str, columns: Sequence[Column]) -> dict[str, object]:
     p: dict[str, object] = {"tenant": tenant, "dataset": dataset}
     for i, c in enumerate(columns):

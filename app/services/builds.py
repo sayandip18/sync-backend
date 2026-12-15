@@ -32,6 +32,21 @@ from app.tenancy import TenantContext
 log = logging.getLogger(__name__)
 
 
+class _StepTimer:
+    """Logs how long each build step took, so a slow build says where the time went."""
+
+    def __init__(self, job_id: UUID) -> None:
+        self.job_id, self.t = job_id, time.perf_counter()
+
+    def __call__(self, name: str) -> None:
+        now = time.perf_counter()
+        log.info(
+            "build step",
+            extra={"fields": {"job_id": str(self.job_id), "step": name, "seconds": round(now - self.t, 2)}},
+        )
+        self.t = now
+
+
 class BuildFailed(Exception):
     pass
 
@@ -160,8 +175,10 @@ class BuildService:
         conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (lock_name,))
         try:
             conn.execute("DROP TABLE IF EXISTS pg_temp.stg")
+            step = _StepTimer(job_id)
             conn.execute(bsql.create_side_table(side, columns))
             conn.execute(bsql.staging_query(columns), params)
+            step("stage")
             counts = row(conn, bsql.counts_query())
             assert counts is not None
             received, loaded, rejected = counts["received"], counts["loaded"], counts["rejected"]
@@ -171,8 +188,10 @@ class BuildService:
                     f"Row accounting failed: received {received}, loaded {loaded}, rejected {rejected}."
                 )
             conn.execute(bsql.insert_loaded(side, columns))
+            step("insert")
             for stmt in bsql.add_keys(side, columns):
                 conn.execute(stmt)
+            step("keys")
 
             # The swap: one transaction, so readers see the old table or the new one, never neither.
             with conn.transaction():
@@ -198,6 +217,7 @@ class BuildService:
                     "rows_loaded = %s, rows_rejected = %s, finished_at = now() WHERE id = %s",
                     (received, loaded, rejected, job_id),
                 )
+            step("swap")
             state.side = None  # renamed to ct_<id>: it is the live table now, not something to drop
         finally:
             conn.execute("DROP TABLE IF EXISTS pg_temp.stg")

@@ -18,7 +18,7 @@ from collections.abc import Sequence
 import psycopg
 from psycopg import sql
 
-from app.db.sql.exprs import ORDER, converted, empty, params, raw
+from app.db.sql.exprs import ORDER, converted, date_parts, empty, params, raw
 from app.db.util import row, rows
 from app.domain.checks import SAMPLE_LIMIT
 from app.domain.ids import RowRef
@@ -50,13 +50,22 @@ def _stage_query(columns: Sequence[Column]) -> sql.Composable:
             ]
         )
     )
-    e = sql.SQL("SELECT s.*, {es} FROM s").format(
-        es=j([sql.SQL("{e} AS {a}").format(e=empty(i, _c("r", i)), a=_c("e", i)) for i in idx])
-    )
+    # Dates: parse the shape once into dp (parts); validity and ambiguity are arithmetic on it.
+    e_cols = [sql.SQL("{e} AS {a}").format(e=empty(i, _c("r", i)), a=_c("e", i)) for i in idx]
+    e_cols += [
+        sql.SQL("{p} AS {a}").format(p=date_parts(i, _c("r", i)), a=_c("dp", i))
+        for i, c in enumerate(columns)
+        if c.type == "date"
+    ]
+    e = sql.SQL("SELECT s.*, {es} FROM s").format(es=j(e_cols))
 
     # ok = a non-empty value that converts. Text always converts, so it has no flag.
     def ok(i: int, c: Column) -> sql.Composable | None:
-        conv = converted(i, c, _c("r", i))
+        conv = (
+            sql.SQL("registry._ymd_date({p})").format(p=_c("dp", i))
+            if c.type == "date"
+            else converted(i, c, _c("r", i))
+        )
         if conv is None:
             return None
         return sql.SQL("(NOT {e} AND {c} IS NOT NULL) AS {a}").format(e=_c("e", i), c=conv, a=_c("ok", i))
@@ -74,8 +83,8 @@ def _stage_query(columns: Sequence[Column]) -> sql.Composable:
             )
         if c.type == "date":
             flags.append(
-                sql.SQL("({ok} AND registry.is_ambiguous({r}, {f})) AS {a}").format(
-                    ok=_c("ok", i), r=_c("r", i), f=sql.Placeholder(f"f{i}"), a=_c("a", i)
+                sql.SQL("({ok} AND registry._ymd_ambiguous({dp}, {f})) AS {a}").format(
+                    ok=_c("ok", i), dp=_c("dp", i), f=sql.Placeholder(f"f{i}"), a=_c("a", i)
                 )
             )
     id_cols = [(i, c) for i, c in enumerate(columns) if c.part_of_id]

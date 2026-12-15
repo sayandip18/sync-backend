@@ -6,6 +6,7 @@
 .PHONY: setup migrate seed run test lint
 
 PYTHON ?= python
+PORT ?= 8000
 ifeq ($(OS),Windows_NT)
 VENV_BIN := .venv/Scripts
 else
@@ -27,8 +28,8 @@ migrate:  ## create every table the service needs, on an empty database
 seed:     ## load the raw rows (term 1)
 	$(PY) seed/load_seed.py
 
-run:      ## start the API on http://localhost:8000
-	$(PY) -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+run:      ## start the API on http://localhost:$(PORT) (make run PORT=8011 if 8000 is taken)
+	$(PY) -m uvicorn app.main:app --host 0.0.0.0 --port $(PORT)
 
 lint:
 	$(PY) -m ruff check . && $(PY) -m ruff format --check .

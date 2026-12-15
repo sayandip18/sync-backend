@@ -14,7 +14,9 @@ checks them against real rows, versions them, and builds typed clean tables with
    quoting client names into identifiers.
 3. **Build to a side table, swap in one transaction.** One set-based staging pass, indexes after the
    load, then drop-and-rename plus catalog and rejected-values updates commit together. Readers see the
-   old complete table or `not_built`. *Against:* updating in place or loading from a Python loop.
+   old complete table or `not_built`. Switching the active version (bonus) works the same way: a view
+   `clean.cv_<dataset id>` is dropped and re-created with the pointer update in one transaction, after
+   guards on rejected rows and column sums. *Against:* updating in place or loading from a Python loop.
 4. **Jobs live in PostgreSQL, run by in-process threads.** `FOR UPDATE SKIP LOCKED`, an advisory lock per
    (tenant, dataset, version), at most `BUILD_MAX_PER_TENANT` running per tenant, and tenants with fewer
    running builds claimed first. *Against:* Redis/Celery (no extra services allowed, and not needed yet).

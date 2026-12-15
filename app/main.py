@@ -13,6 +13,7 @@ from app.api.routers import builds, joins, suggestions, versions
 from app.config import Settings, get_settings
 from app.db.pool import create_pool
 from app.logging import configure_logging
+from app.services.activation import ActivationService
 from app.services.builds import BuildService
 from app.services.clean_data import CleanDataService
 from app.services.job_runner import JobRunner
@@ -41,6 +42,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         runner = JobRunner(pool, build_service, settings.build_worker_threads, settings.build_max_per_tenant)
         build_service.wake = runner.wake  # enqueue nudges a worker instead of waiting for the poll
         app.state.builds = build_service
+        app.state.activation = ActivationService(pool, build_service)
         runner.start()
         try:
             yield

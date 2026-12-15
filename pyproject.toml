@@ -10,6 +10,7 @@ testpaths = ["tests/unit", "tests/integration"]
 pythonpath = ["."]
 markers = [
     "integration: needs PostgreSQL via TEST_DATABASE_URL",
+    "bonus: activate / rollback (zero-downtime version switching)",
 ]
 
 [tool.ruff]

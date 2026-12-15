@@ -17,7 +17,9 @@ SchoolSync sits between AI-suggested table designs and the data dashboards read.
 3. **Builds** typed clean tables from the raw rows in the background, losing no row
    (`rows_received = rows_loaded + rows_rejected`), to a side table that is swapped in atomically.
    Clean rows and rejected values are paged by keyset.
-4. **Checks joins** between two clean tables from the data, never from names, and never calls a join
+4. **Switches the active version without downtime (bonus)** with `activate` and `rollback`: build if
+   needed, guard against lost rows and changed totals, then move readers in one transaction.
+5. **Checks joins** between two clean tables from the data, never from names, and never calls a join
    that double-counts safe.
 
 Every table is isolated per school group (another group's ids are always 404), errors are
@@ -42,6 +44,8 @@ python seed/load_seed.py --term 2   # then run the term 2 public tests
 - `tests/integration`: real PostgreSQL. SQL-vs-Python parity (conversion and the whole profile),
   check -> save -> build -> read, approval, joins, cross-tenant 404 on every endpoint, hostile names,
   swap atomicity under concurrent reads, crash recovery, fair job claiming.
+- Bonus tests (`-m bonus`) include reads from the API and straight from the view that run while the
+  version is activated and rolled back six times; no read may fail or mix versions.
 - `tests/public` (given, unmodified): 20 pass on term 1 data; the 2 term 2 tests pass once term 2 is loaded.
 
 ## What I'd do next
@@ -50,8 +54,10 @@ python seed/load_seed.py --term 2   # then run the term 2 public tests
   (`docs/OPEN_ISSUES.md` #1); it is the one place 10x files hurt.
 - Run builds in separate worker processes and, if load grows, a managed queue (ADR).
 - Cache the per-column profile so an approval that changes one column does not re-scan everything.
-- The bonus (activate / rollback with zero-downtime switching) is designed in DESIGN section 13 and not
-  built yet at this commit.
+- Bonus follow-ups: a view's column set changes when the active version's columns do, so a client that
+  prepares `SELECT *` on `clean.cv_<id>` gets PostgreSQL's "cached plan must not change result type"
+  across such a switch (explicit column lists that exist in both versions are fine). Casting to a fixed
+  shape is the fix if dashboards need it.
 
 ## What I'm unsure about
 
@@ -163,6 +169,20 @@ Green Valley `attendance`, `python scripts/benchmark.py`. Numbers vary by about 
   to change at that scale (profile a sample, or make the check a job); noted for the ADR.
 - Job claiming is fair across tenants and capped per tenant (`BUILD_MAX_PER_TENANT`); covered by
   `tests/integration/test_job_claiming.py`.
+
+### Bonus: activate and rollback (`app/services/activation.py`)
+
+| # | Gap | Chosen behaviour |
+|---|-----|------------------|
+| 47 | What are the guards compared with? | The version readers saw before: the active version if there is one, else the highest completed build other than the new version (before any activation, readers see the highest build, and building the new one must not make it its own baseline). With nothing to compare with, activation just switches. |
+| 48 | "Rows loaded by the active version" | Matched by `raw_record_id`, the identity of a raw row across versions. Rows only the new version loaded (for example term 2 rows) are fine. |
+| 49 | Column sums | Every integer or decimal column present in both versions with the same `meaning`, over rows both loaded; compared as exact numerics, with an all-empty sum counted as 0. A column that is empty in both is not a difference. |
+| 50 | Activating a version that is not built | The same build job as `POST builds` is queued (or the one in flight is awaited) and the request waits up to 10 minutes. A failed build is 409 `activation_refused` with the build's error; a timeout is 409 `build_in_progress`; in both nothing changes. |
+| 51 | Activating the already-active version | 200 no-op, even if its table was never rebuilt. |
+| 52 | What `rollback` does to the history | It sets the active version back to the one before and clears "the one before", so rolling back twice in a row is 409. Activating again records a new "before". |
+| 53 | Rolling back with nothing active, or a version that is not active | 409 `activation_refused` **(DESIGN 15.2 #4)**. Unknown version is 404. |
+| 54 | Rebuilding the active version | The build's swap drops and re-creates the view in the same transaction (the dataset row is locked, so it cannot interleave with an activation). |
+| 55 | Default readers | `GET rows` and `joins/check` without a version use the active version, then the highest build. A page that spans a switch can mix versions across pages, never within one; each answer says its `version`. |
 
 ### Joins (`app/services/joins.py`, `app/domain/joins.py`)
 

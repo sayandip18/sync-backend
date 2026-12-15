@@ -22,3 +22,13 @@ def list_versions(dataset: str, ctx: Tenant, request: Request) -> dict[str, Any]
 @router.get("/datasets/{dataset}/versions/{version}")
 def get_version(dataset: str, version: int, ctx: Tenant, request: Request) -> dict[str, Any]:
     return _svc(request).get(ctx, dataset, version)
+
+
+@router.post("/datasets/{dataset}/versions/{version}/activate")
+def activate_version(dataset: str, version: int, ctx: Tenant, request: Request) -> dict[str, Any]:
+    return request.app.state.activation.activate(ctx, dataset, version)
+
+
+@router.post("/datasets/{dataset}/versions/{version}/rollback")
+def rollback_version(dataset: str, version: int, ctx: Tenant, request: Request) -> dict[str, Any]:
+    return request.app.state.activation.rollback(ctx, dataset, version)

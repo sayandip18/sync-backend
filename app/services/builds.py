@@ -25,6 +25,7 @@ from psycopg_pool import ConnectionPool
 from app.api.errors import not_found
 from app.db.repositories import builds, raw, versions
 from app.db.sql import build_sql as bsql
+from app.db.sql import view_sql
 from app.db.util import row
 from app.domain.models import Column
 from app.tenancy import TenantContext
@@ -195,12 +196,26 @@ class BuildService:
 
             # The swap: one transaction, so readers see the old table or the new one, never neither.
             with conn.transaction():
+                # If this version is the active one, a view depends on its table: it has to be dropped
+                # and re-created around the swap, in this same transaction. The dataset row is locked
+                # so an activation cannot interleave.
+                ds = row(
+                    conn,
+                    "SELECT id, active_version FROM registry.datasets WHERE tenant_id = %s AND dataset = %s "
+                    "FOR UPDATE",
+                    (ctx.tenant_id, dataset),
+                )
+                is_active = ds is not None and ds["active_version"] == version
+                if is_active:
+                    conn.execute(view_sql.drop_view(ds["id"]))
                 conn.execute(sql.SQL("DROP TABLE IF EXISTS clean.{t}").format(t=sql.Identifier(f"ct_{ct}")))
                 conn.execute(
                     sql.SQL("ALTER TABLE clean.{s} RENAME TO {t}").format(
                         s=sql.Identifier(side), t=sql.Identifier(f"ct_{ct}")
                     )
                 )
+                if is_active:
+                    conn.execute(view_sql.create_view(ds["id"], ct, cmap))
                 conn.execute("DELETE FROM registry.rejected_values WHERE clean_table_id = %s", (ct,))
                 if rejected:
                     conn.execute(

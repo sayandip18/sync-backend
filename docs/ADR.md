@@ -17,9 +17,10 @@ checks them against real rows, versions them, and builds typed clean tables with
    old complete table or `not_built`. Switching the active version (bonus) works the same way: a view
    `clean.cv_<dataset id>` is dropped and re-created with the pointer update in one transaction, after
    guards on rejected rows and column sums. *Against:* updating in place or loading from a Python loop.
-4. **Jobs live in PostgreSQL, run by in-process threads.** `FOR UPDATE SKIP LOCKED`, an advisory lock per
-   (tenant, dataset, version), at most `BUILD_MAX_PER_TENANT` running per tenant, and tenants with fewer
-   running builds claimed first. *Against:* Redis/Celery (no extra services allowed, and not needed yet).
+4. **Jobs live in PostgreSQL, run by in-process threads.** A worker holds an advisory lock on its job, so a
+   dead worker's job is recognised and queued again, with any number of processes. Groups take turns, at
+   most `BUILD_MAX_PER_TENANT` running each. *Against:* Redis/RabbitMQ/Celery (no extra services allowed,
+   and the slow part is work inside PostgreSQL, not passing jobs around).
 5. **Tenant isolation at one point.** One dependency maps key to tenant; repositories need the
    `TenantContext` it makes; another tenant's id is always 404. *Against:* per-tenant schemas or
    row-level security (more moving parts for the same guarantee).
@@ -28,17 +29,19 @@ checks them against real rows, versions them, and builds typed clean tables with
 
 ## 50 school groups, 10x bigger files
 
-- **More tenants** adds rows and catalog entries, not code paths: every table is keyed or indexed by
-  `tenant_id` first, each (tenant, dataset, version) has its own clean table (hundreds, not millions),
-  and the per-tenant cap plus fair claiming stop one group's backlog starving the rest. Throughput is
-  `worker threads x 250k rows / ~10 s`; each running build can use 128 MB of `work_mem`.
-- **10x rows** scales linearly (below), and keyset pages stay at a few ms. The one thing that does not
-  fit is the synchronous suggestion check (about 100 s at 2.5M rows): see `docs/OPEN_ISSUES.md`.
+- **More groups** add rows and catalog entries, not code paths: tables are keyed by `tenant_id` first. Slow
+  requests (checks, joins, activations) have a few places each, with a limit per group; over it the answer
+  is 503 with `Retry-After`. Checks have their own connections, so quick requests stay quick.
+- **10x rows** scale linearly (below). One round for 50 groups the size of Green Valley is then about 50
+  minutes of builds on 2 workers (an estimate). `work_mem` of 128 MB applies to each sort or materialize
+  step, in builds and in checks, so count several per running query.
+- **Still limited:** one very large check is slow for its caller, and a new file rebuilds its whole
+  dataset. See `docs/OPEN_ISSUES.md`.
 
 ## Production: queue and cache
 
-- **Queue:** move builds to separate worker processes pulling from the same table first (the code is
-  already safe for many workers); if load grows, a managed queue (for example SQS) with autoscaled
+- **Queue:** move builds to separate worker processes pulling from the same table first (safe, see
+  point 4; the request limits above are per process); if load grows, a managed queue (for example SQS) with autoscaled
   workers, keeping PostgreSQL as the source of truth for job status.
 - **Cache:** none is needed for correctness. For read load, serve `/rows` from a read replica and add
   `ETag` keyed on the clean table's `built_at`. A rebuild changes a version's contents, so a cache that

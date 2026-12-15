@@ -51,7 +51,7 @@ python seed/load_seed.py --term 2   # then run the term 2 public tests
 ## What I'd do next
 
 - Decide what to do about the synchronous suggestion check at very large sizes
-  (`docs/OPEN_ISSUES.md` #1); it is the one place 10x files hurt.
+  (`docs/OPEN_ISSUES.md` #1); it is the main place 10x files still hurt.
 - Run builds in separate worker processes and, if load grows, a managed queue (ADR).
 - Cache the per-column profile so an approval that changes one column does not re-scan everything.
 - Bonus follow-ups: a view's column set changes when the active version's columns do, so a client that
@@ -139,7 +139,7 @@ listed here. Each item says what was chosen and what to change if a reviewer dis
 | 34 | Order of `/rows` | `source_file` then `source_row`, same code point order. |
 | 35 | A second `POST builds` while one is queued | Returns the queued job's id, no second job. A build already *running* does not block a new request: the new job waits behind an advisory lock on (tenant, dataset, version). |
 | 36 | A rebuild fails | The previous complete table stays readable. A version that never built successfully reports `not_built`. |
-| 37 | Service restarts mid-build | On startup, jobs left `running` are marked `failed` ("start the build again") and orphaned side tables are dropped. They are not re-queued, so a build that crashes the process cannot loop. |
+| 37 | Service stops mid-build | The job is queued again and its half-built table dropped. After 2 attempts it is `failed` ("start the build again"), so a build that kills its worker cannot loop. A planned shutdown waits 30 s, then queues long builds again without using an attempt. |
 | 38 | `GET rows` without `version` | Active version if one was activated (bonus), otherwise the highest version with a completed build, else 409 `not_built`. |
 | 39 | `GET rows/rejected` for a version that does not exist | 404. For one that exists but has no completed build: 409 `not_built`. |
 | 40 | JSON form of `decimal` | A JSON number: an integer when the value is whole (`100`), otherwise a float (`7.5`). |
@@ -167,8 +167,15 @@ Green Valley `attendance`, `python scripts/benchmark.py`. Numbers vary by about 
   inlined and was 5x slower per call than a thin plpgsql shell; see migration 002/003 comments.
 - The suggestion check is synchronous by contract, so at 10x it takes minutes. That is the first thing
   to change at that scale (profile a sample, or make the check a job); noted for the ADR.
-- Job claiming is fair across tenants and capped per tenant (`BUILD_MAX_PER_TENANT`); covered by
+- Groups take turns at builds and are capped (`BUILD_MAX_PER_TENANT`); covered by
   `tests/integration/test_job_claiming.py`.
+- `scripts/loadtest.py`, same laptop, 50 groups at once (47 with 4,000 attendance rows, 3 with 100,000):
+  a full round of checks, builds and joins took 27-31 s with 2 workers, with no 500s and `/rows` at
+  106-145 ms p95. 4 and 8 workers took 23-25 s (one 4-worker run took 57 s and did not repeat): at these
+  sizes the checks are the limit. With 14 checks of 45,000 rows at once, the slowest read was 0.25 s,
+  against 2.3 s before checks had their own connections.
+- Not measured: 50 groups at 10x size (about 45 GB of raw rows), and the 2,500,000-row figures above
+  predate the scaling changes. Staging time did not change in a paired comparison at 250,000 rows.
 
 ### Bonus: activate and rollback (`app/services/activation.py`)
 
@@ -177,7 +184,7 @@ Green Valley `attendance`, `python scripts/benchmark.py`. Numbers vary by about 
 | 47 | What are the guards compared with? | The version readers saw before: the active version if there is one, else the highest completed build other than the new version (before any activation, readers see the highest build, and building the new one must not make it its own baseline). With nothing to compare with, activation just switches. |
 | 48 | "Rows loaded by the active version" | Matched by `raw_record_id`, the identity of a raw row across versions. Rows only the new version loaded (for example term 2 rows) are fine. |
 | 49 | Column sums | Every integer or decimal column present in both versions with the same `meaning`, over rows both loaded; compared as exact numerics, with an all-empty sum counted as 0. A column that is empty in both is not a difference. |
-| 50 | Activating a version that is not built | The same build job as `POST builds` is queued (or the one in flight is awaited) and the request waits up to 10 minutes. A failed build is 409 `activation_refused` with the build's error; a timeout is 409 `build_in_progress`; in both nothing changes. |
+| 50 | Activating a version that is not built | The same build job as `POST builds` is queued (or the one in flight is awaited) and the request waits up to 60 s (`ACTIVATION_WAIT_SECONDS`), while the build continues. A failed build is 409 `activation_refused` with the build's error; a timeout is 409 `build_in_progress`; in both nothing changes. |
 | 51 | Activating the already-active version | 200 no-op, even if its table was never rebuilt. |
 | 52 | What `rollback` does to the history | It sets the active version back to the one before and clears "the one before", so rolling back twice in a row is 409. Activating again records a new "before". |
 | 53 | Rolling back with nothing active, or a version that is not active | 409 `activation_refused` **(DESIGN 15.2 #4)**. Unknown version is 404. |
@@ -210,18 +217,20 @@ Things I would change or clarify in the contract, in rough order of importance. 
 
 1. **`POST /suggestions` is synchronous (201).** Fine at the seed size; at about 10x it takes minutes
    (`docs/OPEN_ISSUES.md`). A `202` check job, or an allowance for sampled counts, would scale.
-2. **Undocumented responses.** The text says every request can get 401, but most operations list only
+2. **`503` is not documented.** Every request can get it, with `Retry-After`, when the service is busy or a
+   query hits its time limit. Nothing has been changed then, so a client can simply retry.
+3. **Undocumented responses.** The text says every request can get 401, but most operations list only
    404/409/422. Also missing: `422` on `POST builds` (bad body), on `GET rows` and `GET rejected`
    (`limit` out of range, bad `cursor`, missing `version`), and on non-integer `{version}` path values.
-3. **`rejected` for `duplicate_id`:** the contract says `column` is null but not what `value` is. I
+4. **`rejected` for `duplicate_id`:** the contract says `column` is null but not what `value` is. I
    return the repeated ID.
-4. **Approving a `rejected` suggestion:** only "already approved is 409" is stated. I return 409.
-5. **Dataset path parameter has no pattern**, though the body `dataset` does. A path value that breaks
+5. **Approving a `rejected` suggestion:** only "already approved is 409" is stated. I return 409.
+6. **Dataset path parameter has no pattern**, though the body `dataset` does. A path value that breaks
    the pattern is simply a dataset that does not exist (404).
-6. **Date strictness:** it says "must match the format exactly". Fixed widths (`5/7/2026` fails) and a
+7. **Date strictness:** it says "must match the format exactly". Fixed widths (`5/7/2026` fails) and a
    case-insensitive `Mon` are my reading; worth stating.
-7. **`rows_rejected` vs `/rejected`:** one counts rows, the other values. A sentence on the `Job` schema
+8. **`rows_rejected` vs `/rejected`:** one counts rows, the other values. A sentence on the `Job` schema
    would stop confusion.
-8. **Joins:** the match rate with no non-empty left values (I return 0), and the order of 404/422/409
+9. **Joins:** the match rate with no non-empty left values (I return 0), and the order of 404/422/409
    when several apply, are unstated.
-9. **`Problem.type`:** "a URI or tag ending in a short code". I use `https://schoolsync.example/problems/<code>`.
+10. **`Problem.type`:** "a URI or tag ending in a short code". I use `https://schoolsync.example/problems/<code>`.

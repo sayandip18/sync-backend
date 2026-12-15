@@ -1,8 +1,8 @@
 """What the data looks like, per suggested column, and a pure-Python reference profiler.
 
 The SQL profiler (Phase 2) fills the same dataclasses from set-based queries. Counts are separate
-from the failing-value lists so the SQL side may cap a list while the counts stay exact. Lists hold the
-lowest (source_file, source_row) first.
+from the failing-value lists so the SQL side may cap a list while the counts stay exact. Lists
+hold the lowest (source_file, source_row) first.
 """
 
 from __future__ import annotations

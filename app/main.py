@@ -42,11 +42,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.versions = VersionService(pool)
         app.state.clean_data = CleanDataService(pool)
         app.state.joins = JoinService(pool)
-        runner: JobRunner | None = None
         build_service = BuildService(pool, settings.database_url)
-        runner = JobRunner(pool, build_service, settings.build_worker_threads, settings.build_max_per_tenant)
+        runner = JobRunner(
+            build_service,
+            settings.build_worker_threads,
+            settings.build_max_per_tenant,
+            settings.shutdown_grace_seconds,
+        )
         build_service.wake = runner.wake  # enqueue nudges a worker instead of waiting for the poll
-        app.state.builds = build_service
+        app.state.builds, app.state.runner = build_service, runner
         app.state.activation = ActivationService(pool, build_service)
         runner.start()
         try:

@@ -55,19 +55,22 @@ def test_two_builds_of_the_same_version_at_once_leave_one_correct_table(gv, make
     assert len(all_pages(gv, ds, v)) == 2000
 
 
-def test_recover_fails_interrupted_jobs_and_drops_orphan_tables(client, gv, make_dataset, raw_dsn) -> None:
+def test_recover_fails_a_job_out_of_attempts_and_drops_orphan_tables(
+    client, gv, make_dataset, raw_dsn
+) -> None:
     ds = make_dataset(GV, [{"Code": "A"}])
     v = gv.suggest(ds, [col("Code", "student_id", pid=True)])["version"]
     with psycopg.connect(raw_dsn, autocommit=True) as c:
         jid = c.execute(
-            "INSERT INTO registry.build_jobs (tenant_id, dataset, version, status, started_at) "
-            "VALUES (%s, %s, %s, 'running', now()) RETURNING id",
+            "INSERT INTO registry.build_jobs (tenant_id, dataset, version, status, started_at, attempts) "
+            "VALUES (%s, %s, %s, 'running', now(), 2) RETURNING id",
             (GV, ds, v),
         ).fetchone()[0]
         orphan = "ct_999999_b" + "a" * 32
         c.execute(f'CREATE TABLE clean."{orphan}" (x int)')
     svc: BuildService = client.app.state.builds
-    svc.recover()
+    with psycopg.connect(raw_dsn, autocommit=True) as c:
+        svc.recover(c)
     job = gv.get(f"/jobs/{jid}").json()
     assert job["status"] == "failed" and "Start the build again" in job["error"]
     with psycopg.connect(raw_dsn, autocommit=True) as c:

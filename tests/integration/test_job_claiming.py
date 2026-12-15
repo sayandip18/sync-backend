@@ -84,3 +84,42 @@ def test_one_tenants_backlog_does_not_starve_another(raw_dsn: str) -> None:
             assert {first["tenant_id"], second["tenant_id"]} == {"bulk", "small"}
         finally:
             conn.rollback()
+
+
+def test_groups_take_turns_even_when_jobs_complete(raw_dsn: str) -> None:
+    """With cap 1 every finished group is back at zero running, so age alone must not decide."""
+    with psycopg.connect(raw_dsn) as conn:
+        try:
+            seed(conn, "turn_a", n_queued=3)
+            seed(conn, "turn_b", n_queued=3)
+            seed(conn, "turn_c", n_queued=1)
+            conn.execute(
+                "UPDATE registry.build_jobs SET created_at = now() + interval '1 hour' "
+                "WHERE tenant_id = 'turn_c'"
+            )
+            order = []
+            for _ in range(7):
+                job = claim_job(conn, per_tenant_cap=1)
+                order.append(job["tenant_id"][-1])
+                conn.execute(
+                    "UPDATE registry.build_jobs SET status = 'succeeded' WHERE id = %s", (job["id"],)
+                )
+            # c's only job is the newest of all, yet it runs in the first round, not after both backlogs.
+            assert sorted(order[:3]) == ["a", "b", "c"]
+            assert sorted(order[3:5]) == sorted(order[5:]) == ["a", "b"]
+        finally:
+            conn.rollback()
+
+
+def test_a_version_already_building_is_not_claimed_twice(raw_dsn: str) -> None:
+    with psycopg.connect(raw_dsn) as conn:
+        try:
+            seed(conn, "same", n_queued=1)
+            first = claim_job(conn, per_tenant_cap=5)
+            conn.execute(
+                "INSERT INTO registry.build_jobs (tenant_id, dataset, version) VALUES ('same', %s, %s)",
+                (first["dataset"], first["version"]),
+            )
+            assert claim_job(conn, per_tenant_cap=5) is None
+        finally:
+            conn.rollback()

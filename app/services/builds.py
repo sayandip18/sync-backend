@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -100,20 +101,33 @@ class BuildService:
         return job_body(j)
 
     # -- worker side ---------------------------------------------------------------------------
-    def recover(self) -> None:
-        """Startup: jobs left `running` by a crash are failed, and their half-built tables dropped."""
-        with self.pool.connection() as conn:
-            n = builds.recover_interrupted(conn)
-            orphans = builds.orphaned_side_tables(conn)
-            for name in orphans:
-                conn.execute(sql.SQL("DROP TABLE IF EXISTS clean.{t}").format(t=sql.Identifier(name)))
-        if n or orphans:
-            log.warning(
-                "recovered interrupted builds", extra={"fields": {"jobs": n, "side_tables": len(orphans)}}
-            )
+    def connect(self) -> psycopg.Connection:
+        """A worker's own connection, kept for its life and separate from the API's pool: the job lock and
+        the TEMP staging table belong to the session, and a busy API must not stop builds."""
+        conn = psycopg.connect(self.dsn, autocommit=True)
+        # The duplicate-ID window sorts the whole dataset, and the keys/indexes sort it again.
+        conn.execute("SET work_mem = '128MB'")
+        conn.execute("SET maintenance_work_mem = '256MB'")
+        # If this machine vanishes, the server should notice in minutes (not hours) and free the job.
+        conn.execute("SET tcp_keepalives_idle = 60")
+        conn.execute("SET tcp_keepalives_interval = 10")
+        return conn
 
-    def run_job(self, job: dict[str, Any]) -> None:
-        """Run one claimed job to completion. Never raises: failure is recorded on the job."""
+    def recover(self, conn: psycopg.Connection) -> None:
+        """Pick up what dead workers left: their jobs and their half-built tables. Safe at any time, with
+        any number of processes, because a live worker holds its job's lock."""
+        n, tables = builds.recover_interrupted(conn), builds.drop_orphaned_side_tables(conn)
+        if n or tables:
+            log.warning("recovered interrupted builds", extra={"fields": {"jobs": n, "side_tables": tables}})
+
+    def run_job(
+        self, conn: psycopg.Connection, job: dict[str, Any], stopping: Callable[[], bool] = lambda: False
+    ) -> None:
+        """Run one claimed job to completion; a failed build is recorded on the job, not raised.
+
+        Raises only if the outcome could not be recorded. The caller must then close the connection,
+        which frees the job's lock so `recover` can pick the job up.
+        """
         started = time.perf_counter()
         job_id: UUID = job["id"]
         ctx = TenantContext(job["tenant_id"])
@@ -122,40 +136,37 @@ class BuildService:
             extra={"fields": {"job_id": str(job_id), "dataset": job["dataset"], "version": job["version"]}},
         )
         state = _State()
-        # A dedicated connection: the staging table is TEMP (per session), the lock is per session,
-        # and the swap needs an explicit transaction, so this does not use the shared pool.
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
-            # The duplicate-ID window sorts the whole dataset, and the keys/indexes sort it again.
-            conn.execute("SET work_mem = '128MB'")
-            conn.execute("SET maintenance_work_mem = '256MB'")
-            try:
-                self._build(conn, ctx, job, state)
-            except Exception as e:
+        try:
+            self._build(conn, ctx, job, state)
+        except Exception as e:
+            if conn.closed:
+                raise
+            if stopping() and isinstance(e, psycopg.errors.QueryCanceled):
+                log.info(
+                    "build stopped for shutdown, queued again", extra={"fields": {"job_id": str(job_id)}}
+                )
+                self._drop_side(conn, state)
+                builds.requeue_job(conn, job_id, count_attempt=False)
+            else:
                 log.error("build failed", exc_info=e, extra={"fields": {"job_id": str(job_id)}})
                 self._cleanup_failed(conn, job_id, state, e)
-            else:
-                log.info(
-                    "build finished",
-                    extra={
-                        "fields": {
-                            "job_id": str(job_id),
-                            "seconds": round(time.perf_counter() - started, 2),
-                        }
-                    },
-                )
+        else:
+            log.info(
+                "build finished",
+                extra={"fields": {"job_id": str(job_id), "seconds": round(time.perf_counter() - started, 2)}},
+            )
+        builds.release_job(conn, job_id)
+
+    def _drop_side(self, conn: psycopg.Connection, state: _State) -> None:
+        if state.side:
+            conn.execute(sql.SQL("DROP TABLE IF EXISTS clean.{t}").format(t=sql.Identifier(state.side)))
 
     def _cleanup_failed(self, conn: psycopg.Connection, job_id: UUID, state: _State, e: Exception) -> None:
-        try:
-            if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
-                conn.rollback()
-            if state.side:
-                conn.execute(sql.SQL("DROP TABLE IF EXISTS clean.{t}").format(t=sql.Identifier(state.side)))
-            if state.clean_table_id is not None:
-                builds.mark_clean_table_failed(conn, state.clean_table_id)
-            message = str(e) if isinstance(e, BuildFailed) else f"Build failed: {type(e).__name__}: {e}"
-            builds.fail_job(conn, job_id, message)
-        except Exception as e2:  # the job row must not stay `running` forever; recover() is the net
-            log.error("could not record build failure", exc_info=e2)
+        self._drop_side(conn, state)
+        if state.clean_table_id is not None:
+            builds.mark_clean_table_failed(conn, state.clean_table_id)
+        message = str(e) if isinstance(e, BuildFailed) else f"Build failed: {type(e).__name__}: {e}"
+        builds.fail_job(conn, job_id, message)
 
     def _build(
         self, conn: psycopg.Connection, ctx: TenantContext, job: dict[str, Any], state: _State
@@ -177,6 +188,7 @@ class BuildService:
         try:
             conn.execute("DROP TABLE IF EXISTS pg_temp.stg")
             step = _StepTimer(job_id)
+            self._drop_side(conn, state)  # left by an earlier attempt at this same job
             conn.execute(bsql.create_side_table(side, columns))
             conn.execute(bsql.staging_query(columns), params)
             step("stage")

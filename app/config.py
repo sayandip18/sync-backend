@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     # Builds run in-process; this caps how many one tenant can run at once (ADR point 4).
     build_max_per_tenant: int = 1
     build_worker_threads: int = 2
+    # On shutdown, builds still running after this long are cancelled and queued again.
+    shutdown_grace_seconds: float = 30
 
 
 @lru_cache

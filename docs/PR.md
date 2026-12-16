@@ -53,7 +53,8 @@ python seed/load_seed.py --term 2   # then run the term 2 public tests
 - Decide what to do about the synchronous suggestion check at very large sizes
   (`docs/OPEN_ISSUES.md` #1); it is the main place 10x files still hurt.
 - Run builds in separate worker processes and, if load grows, a managed queue (ADR).
-- Cache the per-column profile so an approval that changes one column does not re-scan everything.
+- Optional Redis is in (ADR "Redis"). Still open there: a metadata cache for the read paths (measure first), and
+  a stronger raw-data signal if anything ever edits `raw_records` rows in place.
 - Bonus follow-ups: a view's column set changes when the active version's columns do, so a client that
   prepares `SELECT *` on `clean.cv_<id>` gets PostgreSQL's "cached plan must not change result type"
   across such a switch (explicit column lists that exist in both versions are fine). Casting to a fixed
@@ -234,3 +235,27 @@ Things I would change or clarify in the contract, in rough order of importance. 
 9. **Joins:** the match rate with no non-empty left values (I return 0), and the order of 404/422/409
    when several apply, are unstated.
 10. **`Problem.type`:** "a URI or tag ending in a short code". I use `https://schoolsync.example/problems/<code>`.
+
+## Optional Redis
+
+Added after the first review round; it is off unless `REDIS_URL` is set, and every use falls back to the
+earlier behaviour when it is unset or down. Why a new library: `redis` (client only), used in
+`app/infra/`. No RabbitMQ: the jobs are rows in PostgreSQL and workers run inside the API process, so a
+broker would only shave up to 0.5 s of start-up from builds that take 10 s or more.
+
+- **Slow-request limits shared across processes** (closes open issue 6 when Redis is on): checks and
+  join/activation scans count in Redis with an atomic script. A crashed process gives its place back when
+  its lease runs out (twice the request's own timeout, plus 60 s). Activations still count per process:
+  they guard that process's request threads.
+- **Cached profiles** (open issue 1, option 3): per column, keyed by a dataset fingerprint, so an approval
+  that changes one column reads one column, and an identical re-check reads none.
+- **Cached join results**: keyed by both clean tables' id and `built_at`, so a rebuild cannot serve an old
+  answer.
+- **Assumption:** raw rows are reloaded (delete and insert), never edited in place. Fingerprint =
+  count + max(id) + max(received_at) + newest migration. An in-place edit would go unnoticed until the
+  cache entry expires (`CACHE_TTL_SECONDS`, 1 hour).
+- **Unsure:** the lease length (too short lets a very slow request lose its place; too long keeps a
+  crashed process's place for that long), and whether a cached profile of thousands of failing values per
+  column (compressed, up to a few hundred KB) is acceptable in your Redis.
+- Tests: `tests/unit/test_slots.py` always runs; `tests/integration/test_redis_slots.py` and
+  `test_result_cache.py` run when `TEST_REDIS_URL` is set (a throwaway Redis; never `REDIS_URL`).

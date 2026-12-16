@@ -18,7 +18,7 @@ Sources of truth: `openapi.yaml` (API) and `DESIGN.md` (design). If this file co
 ## Stack and hard constraints
 
 - Python 3.11+, FastAPI, PostgreSQL 16. Other libraries are fine, but say why in the PR.
-- **No Docker, containers, Redis, or any extra service.** Queues and caches, if needed, are built with PostgreSQL or inside the service.
+- **No Docker or containers for the service, and PostgreSQL is the only required service.** Redis is optional (`REDIS_URL`; see ADR "Redis"): without it, or when it is down, the service behaves as it did before. It must never be needed for correctness or for `make test`. No RabbitMQ or other broker: queues are PostgreSQL tables (ADR point 4).
 - **Do not modify** `openapi.yaml`, `tests/public/`, or `seed/`. If the API looks wrong, add it to the openapi note in the PR description. When ordered to change `openapi.yaml` or the public tests, record what changed and why in `docs/OPENAPI_NOTE.md`.
 - No secrets in the repo. Config comes from environment variables only (`.env.example` lists them).
 

@@ -5,7 +5,7 @@
 |                     |                                                                                                                                        |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | **Source of truth** | Zenalyst take-home brief "SchoolSync: Schema Registry & Clean-Table Service", and `openapi.yaml` (the API contract; it wins on detail) |
-| **Stack**           | Python 3.11+, FastAPI, PostgreSQL 16 (no Docker, no extra services)                                                                    |
+| **Stack**           | Python 3.11+, FastAPI, PostgreSQL 16 (no Docker; Redis optional, see ADR)                                                              |
 | **Status**          | Draft for implementation                                                                                                               |
 | **Rule numbers**    | `R1`–`R18` refer to the numbered rules in section 04 of the brief                                                                      |
 
@@ -40,7 +40,7 @@ The service does **not** call an AI model. Suggestions are given as input (the b
 ### Non-goals
 
 - Producing AI suggestions, or any school or finance domain logic.
-- Docker, containers, external queues or caches. A production queue or cache is discussed in the ADR only.
+- Docker, containers, or external queues. The service must run with PostgreSQL alone. An optional Redis (limits shared across processes, cached profiles and joins) is allowed because nothing depends on it for correctness; see the ADR.
 - Modifying `openapi.yaml`, `tests/public/`, or `seed/`. These must not be modified. If the API looks wrong, put it in a note (the openapi note in the PR description) instead. Only an explicit order from the human owner overrides this; any such change is then recorded in `docs/OPENAPI_NOTE.md`.
 - Dashboards or reports. This service only makes data safe for them.
 

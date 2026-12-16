@@ -5,6 +5,7 @@ psycopg[binary]>=3.2
 psycopg-pool>=3.2
 pydantic>=2.7
 pydantic-settings>=2.3
+redis>=5.0  # optional at run time: only used when REDIS_URL is set
 
 # Tests and lint
 pytest>=8

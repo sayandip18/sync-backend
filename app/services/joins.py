@@ -6,7 +6,7 @@ tables store them (typed), so text IDs compare as text: `000123` is not `123`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import psycopg
@@ -19,6 +19,7 @@ from app.db.pool import prepare_aggregate
 from app.db.repositories import builds, raw, versions
 from app.db.util import row
 from app.domain import joins as dj
+from app.infra.cache import ResultCache, digest
 from app.services.limits import Limits
 from app.tenancy import TenantContext
 
@@ -31,6 +32,7 @@ class _Side:
     version: int
     clean_table_id: int | None  # None until we know it is built
     physical: str | None
+    built_at: str | None = None  # when the table was last built: part of the cache key
 
 
 def _not_built(dataset: str, version: int | None) -> ProblemError:
@@ -42,9 +44,21 @@ def _not_built(dataset: str, version: int | None) -> ProblemError:
     )
 
 
+def _stamp(ct: dict[str, Any]) -> str:
+    """The build time to the microsecond. A rebuild replaces a version's table, so this is what tells a
+    cached answer that the table it was computed from is gone."""
+    return str(int(ct["built_at"].timestamp() * 1_000_000))
+
+
 class JoinService:
-    def __init__(self, pool: ConnectionPool, limits: Limits, timeout_seconds: int) -> None:
-        self.pool, self.limits, self.timeout_seconds = pool, limits, timeout_seconds
+    def __init__(
+        self, pool: ConnectionPool, limits: Limits, timeout_seconds: int, cache: ResultCache | None = None
+    ) -> None:
+        self.pool, self.limits, self.timeout_seconds, self.cache = pool, limits, timeout_seconds, cache
+
+    def _cache_key(self, ctx: TenantContext, lt: _Side, rt: _Side) -> str:
+        sides = [[s.clean_table_id, s.built_at, s.physical] for s in (lt, rt)]
+        return self.cache.key("join", ctx.tenant_id, digest(ctx.tenant_id, sides))  # type: ignore[union-attr]
 
     def _resolve(self, conn: psycopg.Connection, ctx: TenantContext, s: SideSpec) -> _Side:
         if not raw.dataset_exists(conn, ctx, s.dataset):
@@ -58,7 +72,7 @@ class JoinService:
             hit = next((m for m in cmap if m["meaning"] == s.column), None)
             if hit is None:
                 raise _missing_column(s, version)
-            return _Side(s.dataset, s.column, hit["type"], version, ct_id, hit["physical"])
+            return _Side(s.dataset, s.column, hit["type"], version, ct_id, hit["physical"], _stamp(ct))
         columns = versions.version_columns(conn, ctx, s.dataset, s.version)
         if columns is None:
             raise not_found(f"Version {s.version} of dataset '{s.dataset}'")
@@ -74,7 +88,7 @@ class JoinService:
         if ct is None or ct["status"] != "ready":
             raise _not_built(side.dataset, side.version)
         phys = next(m["physical"] for m in ct["column_map"] if m["meaning"] == side.column)
-        return _Side(side.dataset, side.column, side.type, side.version, ct["id"], phys)
+        return _Side(side.dataset, side.column, side.type, side.version, ct["id"], phys, _stamp(ct))
 
     def check(self, ctx: TenantContext, left: SideSpec, right: SideSpec) -> dict[str, Any]:
         with self.pool.connection() as conn:
@@ -87,10 +101,17 @@ class JoinService:
                     f"{rt.type}; only columns of the same type can be joined.",
                 )
             lt, rt = self._ready(conn, ctx, lt), self._ready(conn, ctx, rt)
-        # Both tables are read in full, so this part takes its turn; the answers above never wait.
-        with self.limits.aggregates.slot(ctx.tenant_id), self.pool.connection() as conn:
-            prepare_aggregate(conn, self.timeout_seconds)
-            stats = _stats(conn, lt, rt)
+        # A table never changes until it is rebuilt, and a rebuild changes `built_at`: same tables, same
+        # answer. A hit skips the scan, the slot and the connection.
+        key = self._cache_key(ctx, lt, rt) if self.cache else None
+        stats = self._cached_stats(key) if key else None
+        if stats is None:
+            # Both tables are read in full, so this part takes its turn; the answers above never wait.
+            with self.limits.aggregates.slot(ctx.tenant_id), self.pool.connection() as conn:
+                prepare_aggregate(conn, self.timeout_seconds)
+                stats = _stats(conn, lt, rt)
+            if key:
+                self.cache.set(key, asdict(stats))  # type: ignore[union-attr]
         v = dj.classify(stats)
         return {
             "left_rows": v.left_rows,
@@ -102,6 +123,15 @@ class JoinService:
             "double_counts": v.double_counts,
             "decision": v.decision,
         }
+
+    def _cached_stats(self, key: str) -> dj.JoinStats | None:
+        found = self.cache.get(key)  # type: ignore[union-attr]
+        if found is None:
+            return None
+        try:
+            return dj.JoinStats(**found)
+        except TypeError:
+            return None  # an entry of another shape: a miss
 
 
 def _missing_column(s: SideSpec, version: int) -> ProblemError:

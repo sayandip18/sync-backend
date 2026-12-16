@@ -25,3 +25,24 @@ def dataset_exists(conn: psycopg.Connection, ctx: TenantContext, dataset: str) -
         (ctx.tenant_id, dataset),
     )
     return found is not None
+
+
+def profile_fingerprint(conn: psycopg.Connection, ctx: TenantContext, dataset: str) -> str:
+    """A short string that changes whenever a profile of this dataset could change.
+
+    Rows are loaded by deleting and re-inserting, and ids come from a sequence, so a reload or a new file
+    moves `max(id)` (and usually the count and `max(received_at)`). The newest migration is included
+    because the conversion rules are SQL functions that a migration may replace. Rows edited in place
+    would not be noticed; nothing in the service or the seed loader does that.
+
+    One pass over the dataset's rows: milliseconds at 250k, against minutes for the profile it can skip.
+    """
+    r = conn.execute(
+        "SELECT count(*), max(id), max(received_at) FROM raw_records WHERE tenant_id = %s AND dataset = %s",
+        (ctx.tenant_id, dataset),
+    ).fetchone()
+    assert r is not None
+    count, max_id, max_at = r
+    stamp = int(max_at.timestamp() * 1_000_000) if max_at is not None else 0
+    migration = scalar(conn, "SELECT max(filename) FROM registry.schema_migrations") or ""
+    return f"{migration}.{count}.{max_id}.{stamp}"

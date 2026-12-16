@@ -31,6 +31,13 @@ class Settings(BaseSettings):
     aggregate_timeout_seconds: int = 60
     activation_max_waiting: int = 10
     activation_wait_seconds: float = 60
+    # Optional Redis: makes the slow-request limits hold across processes. Unset, or down, the service
+    # counts in each process's own memory (see app/infra/redis.py).
+    redis_url: str | None = None
+    redis_key_prefix: str = "schoolsync"
+    redis_timeout_seconds: float = 0.25
+    redis_cooloff_seconds: float = 5  # after a failed call, skip Redis for this long
+    cache_ttl_seconds: int = 3600  # cached profiles and join results (keys already change with the data)
     # On shutdown, builds still running after this long are cancelled and queued again.
     shutdown_grace_seconds: float = 30
 

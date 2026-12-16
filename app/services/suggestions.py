@@ -5,7 +5,9 @@ Services own the transaction: one `pool.connection()` block is one commit.
 
 from __future__ import annotations
 
+import logging
 import uuid
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -17,8 +19,12 @@ from app.db.repositories import profiler, raw, suggestions, versions
 from app.domain import checks as ck
 from app.domain.diff import Change, diff
 from app.domain.models import Column, UnknownOverrideColumn, apply_overrides, validate_columns
+from app.domain.profile import Profile
 from app.services.limits import Limits
+from app.services.profile_cache import ProfileCache
 from app.tenancy import TenantContext
+
+log = logging.getLogger(__name__)
 
 # Stored status for each automatic decision; an approved one is moved to 'approved' once saved.
 _STATUS = {"approved": "open", "needs_review": "open", "rejected": "rejected"}
@@ -72,15 +78,53 @@ def _approvable(s: dict[str, Any] | None) -> dict[str, Any]:
 
 
 class SuggestionService:
-    def __init__(self, pool: ConnectionPool, check_pool: ConnectionPool, limits: Limits) -> None:
-        self.pool, self.check_pool, self.limits = pool, check_pool, limits
+    def __init__(
+        self,
+        pool: ConnectionPool,
+        check_pool: ConnectionPool,
+        limits: Limits,
+        cache: ProfileCache | None = None,
+    ) -> None:
+        self.pool, self.check_pool, self.limits, self.cache = pool, check_pool, limits, cache
 
     def _check(self, ctx: TenantContext, dataset: str, columns: list[Column]) -> list[ck.CheckResult]:
         """Read every raw row and evaluate the design: minutes for millions of rows. It takes its turn, on
         connections of its own, and no lock or other transaction is held meanwhile."""
+        if self.cache is None:
+            return ck.evaluate(columns, self._scan(ctx, dataset, columns))
+        with self.pool.connection() as conn:
+            fingerprint = raw.profile_fingerprint(conn, ctx, dataset)
+        have = self.cache.load(ctx.tenant_id, dataset, fingerprint, columns)
+        missing = {c.source_name for c in columns if c.source_name not in have.columns}
+        need_ids = any(c.part_of_id for c in columns) and have.ids is None
+        if missing or need_ids:
+            # Read only what is not cached. A column kept just for the ID is read as part of the ID and,
+            # since it is read anyway, cached too.
+            work = [
+                replace(c, part_of_id=need_ids and c.part_of_id)
+                for c in columns
+                if c.source_name in missing or (need_ids and c.part_of_id)
+            ]
+            fresh = self._scan(ctx, dataset, work)
+            self.cache.store(ctx.tenant_id, dataset, fingerprint, work, dict(fresh.columns), fresh.ids)
+            have.columns.update(fresh.columns)
+            have.ids = fresh.ids if need_ids else have.ids
+        log.info(
+            "profile cache",
+            extra={
+                "fields": {
+                    "dataset": dataset,
+                    "columns": len(columns),
+                    "read": len(missing),
+                    "id_read": need_ids,
+                }
+            },
+        )
+        return ck.evaluate(columns, Profile(columns=have.columns, ids=have.ids))
+
+    def _scan(self, ctx: TenantContext, dataset: str, columns: list[Column]) -> Profile:
         with self.limits.checks.slot(ctx.tenant_id), self.check_pool.connection() as conn:
-            profile = profiler.profile_dataset(conn, ctx.tenant_id, dataset, columns)
-        return ck.evaluate(columns, profile)
+            return profiler.profile_dataset(conn, ctx.tenant_id, dataset, columns)
 
     # -- POST /suggestions -----------------------------------------------------------------------
     def submit(self, ctx: TenantContext, body: SuggestionIn) -> dict[str, Any]:

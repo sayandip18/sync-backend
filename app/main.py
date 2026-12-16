@@ -12,6 +12,8 @@ from app.api.middleware import RequestContextMiddleware
 from app.api.routers import builds, joins, suggestions, versions
 from app.config import Settings, get_settings
 from app.db.pool import create_pool
+from app.infra.cache import ResultCache
+from app.infra.redis import RedisGate, create_gate
 from app.logging import configure_logging
 from app.services.activation import ActivationService
 from app.services.builds import BuildService
@@ -19,6 +21,7 @@ from app.services.clean_data import CleanDataService
 from app.services.job_runner import JobRunner
 from app.services.joins import JoinService
 from app.services.limits import Limits
+from app.services.profile_cache import ProfileCache
 from app.services.suggestions import SuggestionService
 from app.services.versions import VersionService
 from app.tenancy import TenantDirectory
@@ -43,13 +46,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         pool.open(wait=True)
         check_pool.open(wait=True)
-        limits = Limits.from_settings(settings)
+        gate: RedisGate | None = None
+        if settings.redis_url:
+            gate = create_gate(
+                settings.redis_url,
+                settings.redis_key_prefix,
+                settings.redis_timeout_seconds,
+                settings.redis_cooloff_seconds,
+            )
+        limits = Limits.from_settings(settings, gate)
+        cache = ResultCache(gate, settings.cache_ttl_seconds) if gate else None
         app.state.pool = pool
         app.state.tenants = TenantDirectory.load(settings.tenants_file)
-        app.state.suggestions = SuggestionService(pool, check_pool, limits)
+        app.state.suggestions = SuggestionService(
+            pool, check_pool, limits, ProfileCache(cache) if cache else None
+        )
         app.state.versions = VersionService(pool)
         app.state.clean_data = CleanDataService(pool)
-        app.state.joins = JoinService(pool, limits, settings.aggregate_timeout_seconds)
+        app.state.joins = JoinService(pool, limits, settings.aggregate_timeout_seconds, cache)
         build_service = BuildService(pool, settings.database_url)
         runner = JobRunner(
             build_service,
@@ -73,6 +87,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             runner.stop()
             check_pool.close()
             pool.close()
+            if gate is not None:
+                gate.close()
 
     app = FastAPI(title="SchoolSync", version="1.0.0", lifespan=lifespan)
     app.add_middleware(RequestContextMiddleware)

@@ -190,7 +190,7 @@ def clean_table(
 ) -> dict[str, Any] | None:
     return row(
         conn,
-        "SELECT id, version, status, column_map FROM registry.clean_tables "
+        "SELECT id, version, status, column_map, built_at FROM registry.clean_tables "
         "WHERE tenant_id = %s AND dataset = %s AND version = %s",
         (ctx.tenant_id, dataset, version),
     )
@@ -200,7 +200,7 @@ def default_clean_table(conn: psycopg.Connection, ctx: TenantContext, dataset: s
     """The active version if one was activated (bonus), else the highest completed build."""
     return row(
         conn,
-        "SELECT c.id, c.version, c.status, c.column_map FROM registry.clean_tables c "
+        "SELECT c.id, c.version, c.status, c.column_map, c.built_at FROM registry.clean_tables c "
         "LEFT JOIN registry.datasets d ON d.tenant_id = c.tenant_id AND d.dataset = c.dataset "
         "WHERE c.tenant_id = %s AND c.dataset = %s AND c.status = 'ready' "
         "ORDER BY (c.version = d.active_version) DESC NULLS LAST, c.version DESC LIMIT 1",

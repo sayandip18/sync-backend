@@ -14,12 +14,21 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 from app.api.errors import Busy
 from app.config import Settings
+from app.infra.redis import RedisGate
+from app.infra.slots import LocalSlots, RedisSlots, ResilientSlots, SlotBackend
 
 
 class Limiter:
+    """`backend` keeps the running counts (this process's memory by default, or shared through Redis). The
+    waiting queue is always this process's own: what it protects is this process's request threads."""
+
+    # How often a waiter looks again. Needed because a place freed in another process sends no signal.
+    SHARED_POLL_SECONDS = 0.1
+
     def __init__(
         self,
         what: str,
@@ -29,16 +38,18 @@ class Limiter:
         max_waiting_per_group: int = 3,  # with the one running: a group's four datasets at once
         wait_seconds: float = 0,
         retry_after: int = 30,
+        backend: SlotBackend | None = None,
+        poll_seconds: float | None = None,
     ) -> None:
         self.what, self.total, self.per_group = what, total, per_group
         self.max_waiting, self.max_waiting_per_group = max_waiting, max_waiting_per_group
         self.wait_seconds, self.retry_after = wait_seconds, retry_after
+        self.backend: SlotBackend = backend or LocalSlots(total, per_group)
+        # None: wait for a local release to wake us (exact). A number: also look again this often.
+        self.poll_seconds = poll_seconds
         self._changed = threading.Condition()
-        self._running: Counter[str] = Counter()
+        self._freed = 0  # counts releases, so a release between "no room" and "wait" is not missed
         self._waiting: Counter[str] = Counter()
-
-    def _room(self, group: str) -> bool:
-        return self._running.total() < self.total and self._running[group] < self.per_group
 
     def _busy(self) -> Busy:
         return Busy(
@@ -48,30 +59,48 @@ class Limiter:
 
     @contextmanager
     def slot(self, group: str) -> Iterator[None]:
-        with self._changed:
-            if not self._room(group):
-                self._wait(group)
-            self._running[group] += 1
+        token = self._acquire(group)
         try:
             yield
         finally:
+            self.backend.release(group, token)
             with self._changed:
-                self._running[group] -= 1
+                self._freed += 1
                 self._changed.notify_all()
 
-    def _wait(self, group: str) -> None:
-        if self._waiting.total() >= self.max_waiting or self._waiting[group] >= self.max_waiting_per_group:
-            raise self._busy()
-        self._waiting[group] += 1
+    def _acquire(self, group: str) -> Any:
+        token = self.backend.try_acquire(group)
+        if token is not None:
+            return token
+        return self._wait(group)
+
+    def _wait(self, group: str) -> Any:
+        with self._changed:
+            if (
+                self._waiting.total() >= self.max_waiting
+                or self._waiting[group] >= self.max_waiting_per_group
+            ):
+                raise self._busy()
+            self._waiting[group] += 1
         try:
             deadline = time.monotonic() + self.wait_seconds
-            while not self._room(group):
+            while True:
+                with self._changed:
+                    seen = self._freed
+                token = self.backend.try_acquire(group)  # not under the lock: it may be a network call
+                if token is not None:
+                    return token
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise self._busy()
-                self._changed.wait(left)
+                with self._changed:
+                    if self._freed == seen:
+                        self._changed.wait(
+                            left if self.poll_seconds is None else min(left, self.poll_seconds)
+                        )
         finally:
-            self._waiting[group] -= 1
+            with self._changed:
+                self._waiting[group] -= 1
 
 
 @dataclass(frozen=True)
@@ -84,7 +113,24 @@ class Limits:
     activations: Limiter  # requests waiting for a build
 
     @classmethod
-    def from_settings(cls, s: Settings) -> Limits:
+    def from_settings(cls, s: Settings, gate: RedisGate | None = None) -> Limits:
+        """With a Redis gate, the limits that protect PostgreSQL hold across every process. `activations`
+        protects this process's request threads, so it always counts locally."""
+
+        def backend(name: str, total: int, per_group: int, hold_seconds: float) -> SlotBackend | None:
+            if gate is None:
+                return None
+            # A place is held for several statements, each with its own timeout: leave generous room.
+            lease = 2 * hold_seconds + 60
+            return ResilientSlots(
+                RedisSlots(gate, name, total, per_group, lease), LocalSlots(total, per_group)
+            )
+
+        def poll(shared: SlotBackend | None) -> float | None:
+            return None if shared is None else Limiter.SHARED_POLL_SECONDS
+
+        checks = backend("checks", s.check_max_concurrent, s.check_max_per_tenant, s.check_timeout_seconds)
+        aggregates = backend("aggregates", s.aggregate_max_concurrent, 1, s.aggregate_timeout_seconds)
         return cls(
             checks=Limiter(
                 "suggestion checks",
@@ -92,6 +138,8 @@ class Limits:
                 s.check_max_per_tenant,
                 max_waiting=6,
                 wait_seconds=30,
+                backend=checks,
+                poll_seconds=poll(checks),
             ),
             aggregates=Limiter(
                 "join checks and activations",
@@ -100,6 +148,8 @@ class Limits:
                 max_waiting=6,
                 wait_seconds=15,
                 retry_after=10,
+                backend=aggregates,
+                poll_seconds=poll(aggregates),
             ),
             activations=Limiter("activations", s.activation_max_waiting, 2),
         )

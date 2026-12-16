@@ -50,7 +50,8 @@ def raw_dsn(migrated_dsn: str) -> str:
 
 @pytest.fixture(scope="session")
 def client(raw_dsn: str):
-    settings = Settings(database_url=raw_dsn, tenants_file=ROOT / "seed" / "tenants.json")
+    # redis_url=None: these tests must not pick up a REDIS_URL from the developer's environment.
+    settings = Settings(database_url=raw_dsn, tenants_file=ROOT / "seed" / "tenants.json", redis_url=None)
     with TestClient(create_app(settings), raise_server_exceptions=False) as c:
         yield c
 

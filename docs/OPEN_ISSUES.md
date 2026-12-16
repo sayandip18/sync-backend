@@ -19,9 +19,10 @@ do. Numbers are stable.
   1. Profile a sample for the counts and only scan fully for the exact failing rows. This changes the
      numbers the API reports, so the contract has to allow it.
   2. Return `202` with a check job and let clients poll, like builds. Contract change.
-  3. Keep it synchronous but cache the per-column profile per `(dataset, raw row count)`, so an
-     approval re-check that changes one column only re-profiles that column. No contract change, and
-     it helps the approve path (which re-profiles everything today).
+  3. Keep it synchronous but cache the per-column profile, so an approval re-check that changes one
+     column only re-profiles that column. **Done, with optional Redis** (ADR "Redis"): a repeat check
+     went from 8.6 s to 0.3 s on the Green Valley seed. The first check of new data is still a full scan,
+     so the problem above remains for the first caller.
 
 ## 2. Failing values are capped at 5,000 per check
 
@@ -56,5 +57,10 @@ do. Numbers are stable.
 
 ## 6. The limits on slow requests are per process
 
-- **Today:** two API processes allow twice as many checks and joins as one.
-- **What to do:** lower the settings to match, or count in PostgreSQL if many processes are needed.
+- **Today:** without Redis, two API processes allow twice as many checks and joins as one. **With
+  `REDIS_URL` set** the checks and join/activation scans are counted across processes (measured: 3 at once
+  at most, against 6 with two processes). If Redis is down, they fall back to per-process counts.
+- **Still per process:** the waiting queue and the activation limit, because they protect that process's
+  request threads.
+- **What to do without Redis:** lower the settings to match, or count in PostgreSQL if many processes
+  are needed.

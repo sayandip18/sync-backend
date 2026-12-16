@@ -1,0 +1,22 @@
+[project]
+name = "schoolsync"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+# importlib mode: tests/public, unit and integration each have their own conftest.py / basenames.
+addopts = "--import-mode=importlib"
+testpaths = ["tests/unit", "tests/integration"]
+pythonpath = ["."]
+markers = [
+    "integration: needs PostgreSQL via TEST_DATABASE_URL",
+    "bonus: activate / rollback (zero-downtime version switching)",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["seed", "tests/public"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S608"]  # S608: SQL built from strings; see AGENTS.md safety rule 1
